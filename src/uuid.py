@@ -1,7 +1,22 @@
-import random
+import sys
 
-def uuid4():
-    hex_chars = "0123456789abcdef"
-    def r_hex(n):
-        return "".join(random.choice(hex_chars) for _ in range(n))
-    return f"{r_hex(8)}-{r_hex(4)}-4{r_hex(3)}-a{r_hex(3)}-{r_hex(12)}"
+if getattr(sys, "implementation", None) and sys.implementation.name != "micropython":
+    import importlib.util
+    import os as _os
+    import sysconfig as _sysconfig
+
+    _spec = importlib.util.spec_from_file_location(
+        __name__, _os.path.join(_sysconfig.get_paths()["stdlib"], "uuid.py")
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules[__name__] = _mod
+    _spec.loader.exec_module(_mod)
+else:
+    import os as _uos
+
+    def uuid4():
+        raw = bytearray(_uos.urandom(16))
+        raw[6] = (raw[6] & 0x0F) | 0x40
+        raw[8] = (raw[8] & 0x3F) | 0x80
+        hx = "".join("%02x" % b for b in raw)
+        return f"{hx[:8]}-{hx[8:12]}-{hx[12:16]}-{hx[16:20]}-{hx[20:32]}"

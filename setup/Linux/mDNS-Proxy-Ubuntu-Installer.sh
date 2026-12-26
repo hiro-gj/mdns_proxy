@@ -1,15 +1,17 @@
 #!/bin/bash
 
 # mDNS-Proxy-Ubuntu-Installer.sh
-# mDNS Proxyの自動インストールスクリプト (Ubuntu 24.04向け)
-# curl https://raw.githubusercontent.com/hiro-gj/mdns_proxy/main/mDNS-Proxy-Ubuntu-Installer.sh > mDNS-Proxy-Ubuntu-Installer.sh
+# mDNS Proxy 自動インストールスクリプト (Ubuntu 24.04向け)
+# 実行時は環境変数 MDNS_PROXY_REPO="<owner>/<repo>" を指定するか、ローカルZIP/リポジトリ同梱環境から実行してください。
 
-set -e
+set -euo pipefail
 
-# 変数定義
-REPO="hiro-gj/mdns_proxy"
-INSTALL_DIR="/opt/mdns_proxy"
+INSTALL_DIR="${MDNS_PROXY_INSTALL_DIR:-/opt/mdns_proxy}"
+MDNS_DOMAIN_LABEL="${MDNS_DOMAIN:-local}"
 SERVICE_FILE="/etc/systemd/system/mdns_proxy.service"
+ENV_FILE="/etc/default/mdns_proxy"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT_CANDIDATE="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || true)"
 
 echo "=== mDNS Proxy Installer ==="
 
@@ -17,24 +19,19 @@ echo "[1/4] パッケージの更新と必要なツールのインストール..
 sudo apt -y update
 sudo apt -y install python3 python3-pip unzip curl jq
 
-# nss-mdns の設定（/etc/mdns.allow および /etc/nsswitch.conf）の自動調整
 echo "[+] /etc/mdns.allow および /etc/nsswitch.conf の設定状態を確認しています..."
 MDNS_ALLOW="/etc/mdns.allow"
+DOMAIN_ENTRY=".${MDNS_DOMAIN_LABEL#.}"
+DOMAIN_ENTRY_DOT="${DOMAIN_ENTRY%.}."
 if [ ! -f "$MDNS_ALLOW" ]; then
-    echo "[+] $MDNS_ALLOW が存在しないため作成し、.local 設定を追加します..."
-    sudo bash -c "cat > $MDNS_ALLOW" << 'EOF'
-.local
-.local.
-EOF
+    echo "[+] $MDNS_ALLOW を作成し、${DOMAIN_ENTRY} 設定を追加します..."
+    sudo bash -c "printf '%s\n%s\n' '$DOMAIN_ENTRY' '$DOMAIN_ENTRY_DOT' > '$MDNS_ALLOW'"
 else
-    if ! grep -q "^\.local$" "$MDNS_ALLOW" && ! grep -q "^\.local\.$" "$MDNS_ALLOW"; then
-        echo "[+] $MDNS_ALLOW に .local 設定を追加します..."
-        sudo bash -c "cat >> $MDNS_ALLOW" << 'EOF'
-.local
-.local.
-EOF
+    if ! grep -Fxq "$DOMAIN_ENTRY" "$MDNS_ALLOW" && ! grep -Fxq "$DOMAIN_ENTRY_DOT" "$MDNS_ALLOW"; then
+        echo "[+] $MDNS_ALLOW に ${DOMAIN_ENTRY} 設定を追加します..."
+        sudo bash -c "printf '%s\n%s\n' '$DOMAIN_ENTRY' '$DOMAIN_ENTRY_DOT' >> '$MDNS_ALLOW'"
     else
-        echo "[+] $MDNS_ALLOW に既に .local 設定が存在します。"
+        echo "[+] $MDNS_ALLOW に既に ${DOMAIN_ENTRY} 設定が存在します。"
     fi
 fi
 
@@ -48,47 +45,59 @@ if [ -f "$NSSWITCH" ]; then
 fi
 
 echo "[2/4] ソースコードの取得と展開..."
-TMP_DIR=$(mktemp -d)
-ORIGINAL_PWD=$(pwd)
+TMP_DIR="$(mktemp -d)"
+cleanup_tmp() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup_tmp EXIT
+ORIGINAL_PWD="$(pwd)"
 
-# ローカルにzipファイルが存在するか確認
 LOCAL_ZIP=""
 for f in "$ORIGINAL_PWD"/mdns_proxy-*.zip "$ORIGINAL_PWD"/mdns-proxy-*.zip; do
-  if [ -f "$f" ]; then
-    LOCAL_ZIP="$f"
-    break
-  fi
+    if [ -f "$f" ]; then
+        LOCAL_ZIP="$f"
+        break
+    fi
 done
 
 if [ -n "$LOCAL_ZIP" ]; then
-  echo "[+] サーバ上の既存ZIPファイルを見つけました: $(basename "$LOCAL_ZIP")"
-  echo "[+] このZIPファイルを使用してインストールします。"
-  cp "$LOCAL_ZIP" "$TMP_DIR/mdns_proxy.zip"
-else
-  echo "[+] インターネットから最新リリースをダウンロードします..."
-  # 最新リリース情報を取得
-  RELEASE_JSON=$(curl -s "https://api.github.com/repos/${REPO}/releases/latest")
-
-  # 最新リリースのZIPアセットのURLを動的に取得
-  ZIP_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[]? | select(.name | endswith(".zip")) | .browser_download_url')
-
-  # もしリリースのZIPアセットのURLが直接取得できなかった場合、最新タグ名からActionsビルドのZIP URLを構築
-  if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
-    TAG_NAME=$(echo "$RELEASE_JSON" | jq -r '.tag_name')
-    if [ -n "$TAG_NAME" ] && [ "$TAG_NAME" != "null" ]; then
-      echo "GitHub Releaseのアセットから直接ZIP URLを取得できなかったため、タグ [${TAG_NAME}] のビルドZIP URLを構築してダウンロードします..."
-      ZIP_URL="https://github.com/${REPO}/releases/download/${TAG_NAME}/mdns_proxy-${TAG_NAME}.zip"
-    else
-      echo "最新リリースのタグ情報を取得できなかったため、mainブランチのZIPにフォールバックします..."
-      ZIP_URL="https://github.com/${REPO}/archive/refs/heads/main.zip"
+    echo "[+] ローカルZIPファイルを使用します: $(basename "$LOCAL_ZIP")"
+    cp "$LOCAL_ZIP" "$TMP_DIR/mdns_proxy.zip"
+    if [ -n "${MDNS_PROXY_ZIP_SHA256:-}" ]; then
+        echo "${MDNS_PROXY_ZIP_SHA256}  $TMP_DIR/mdns_proxy.zip" | sha256sum -c -
     fi
-  fi
+    cd "$TMP_DIR"
+    unzip -q mdns_proxy.zip
+elif [ -n "$REPO_ROOT_CANDIDATE" ] && [ -d "$REPO_ROOT_CANDIDATE/src" ] && [ -f "$REPO_ROOT_CANDIDATE/src/main.py" ]; then
+    echo "[+] 同梱のローカルリポジトリソースを使用します: $REPO_ROOT_CANDIDATE"
+    cp -r "$REPO_ROOT_CANDIDATE/src" "$TMP_DIR/src"
+    [ -f "$REPO_ROOT_CANDIDATE/system.ini" ] && cp "$REPO_ROOT_CANDIDATE/system.ini" "$TMP_DIR/system.ini"
+    [ -f "$REPO_ROOT_CANDIDATE/search_hosts.ini" ] && cp "$REPO_ROOT_CANDIDATE/search_hosts.ini" "$TMP_DIR/search_hosts.ini"
+    [ -f "$REPO_ROOT_CANDIDATE/LICENSE" ] && cp "$REPO_ROOT_CANDIDATE/LICENSE" "$TMP_DIR/LICENSE"
+    cd "$TMP_DIR"
+else
+    REPO="${MDNS_PROXY_REPO:?環境変数 MDNS_PROXY_REPO (owner/repo) を設定してください}"
+    echo "[+] GitHub リポジトリ (${REPO}) から最新リリースをダウンロードします..."
+    RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" || echo "{}")"
+    ZIP_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[]? | select(.name | endswith(".zip")) | .browser_download_url' | head -n 1)"
 
-  curl -L -o "$TMP_DIR/mdns_proxy.zip" "$ZIP_URL"
+    if [ -z "$ZIP_URL" ] || [ "$ZIP_URL" = "null" ]; then
+        TAG_NAME="$(echo "$RELEASE_JSON" | jq -r '.tag_name // empty')"
+        if [ -n "$TAG_NAME" ]; then
+            ZIP_URL="https://github.com/${REPO}/releases/download/${TAG_NAME}/mdns_proxy-${TAG_NAME}.zip"
+        else
+            ZIP_URL="https://github.com/${REPO}/archive/refs/heads/main.zip"
+        fi
+    fi
+
+    curl -fL -o "$TMP_DIR/mdns_proxy.zip" "$ZIP_URL"
+    if [ -n "${MDNS_PROXY_ZIP_SHA256:-}" ]; then
+        echo "${MDNS_PROXY_ZIP_SHA256}  $TMP_DIR/mdns_proxy.zip" | sha256sum -c -
+    fi
+    cd "$TMP_DIR"
+    unzip -q mdns_proxy.zip
 fi
 
-cd "$TMP_DIR"
-unzip -q mdns_proxy.zip
 
 # インストール先の作成
 sudo mkdir -p "$INSTALL_DIR"
@@ -173,30 +182,45 @@ sudo rm -f "$INSTALL_DIR/src/os.py"
 sudo rm -rf "$INSTALL_DIR/src/http"
 sudo rm -rf "$INSTALL_DIR/src/urllib"
 
-# データベースアクセス権限の適切な調整 (一般ユーザー手動実行のサポート)
-# ディレクトリおよび SQLite WAL 作成のために適切な書き込み権限を付与
-sudo mkdir -p "$INSTALL_DIR/db"
-sudo chmod 777 "$INSTALL_DIR/db"
+# 最小権限の原則に基づきディレクトリ・DB権限を設定 (750 / 640)
+sudo mkdir -p "$INSTALL_DIR/db" "$INSTALL_DIR/log"
+sudo chmod 750 "$INSTALL_DIR/db" "$INSTALL_DIR/log"
 if [ -f "$INSTALL_DIR/db/mdns_proxy.sqlite3" ]; then
-    sudo chmod 666 "$INSTALL_DIR/db/mdns_proxy.sqlite3"
+    sudo chmod 640 "$INSTALL_DIR/db/mdns_proxy.sqlite3"
 fi
 
-# 一時ディレクトリの削除
-cd ~
-rm -rf "$TMP_DIR"
+if [ ! -f "$ENV_FILE" ]; then
+    echo "[+] 環境変数ファイル ($ENV_FILE) を作成しています..."
+    sudo bash -c "cat > '$ENV_FILE'" << 'EOF'
+# mDNS Proxy Environment Configuration
+# プロキシ間HMAC認証用の共有シークレット（全プロキシで同一のランダム文字列を設定推奨）
+# MDNS_PROXY_SHARED_SECRET=
+# mDNS対象ドメインラベル（デフォルト: local）
+# MDNS_DOMAIN=local
+EOF
+    sudo chmod 600 "$ENV_FILE"
+fi
+
+cd "$ORIGINAL_PWD"
 
 echo "[3/4] systemdサービスファイルの作成..."
-sudo bash -c "cat > $SERVICE_FILE" << 'EOF'
+sudo bash -c "cat > '$SERVICE_FILE'" << EOF
 [Unit]
 Description=mDNS Proxy Service
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/opt/mdns_proxy
-ExecStart=/usr/bin/python3 /opt/mdns_proxy/src/main.py --daemon
-Restart=on-failure
+WorkingDirectory=${INSTALL_DIR}
+EnvironmentFile=-${ENV_FILE}
+ExecStart=/usr/bin/python3 ${INSTALL_DIR}/src/main.py --daemon
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=${INSTALL_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -207,6 +231,7 @@ sudo systemctl daemon-reload
 
 echo "=== インストール完了 ==="
 echo "インストール先: $INSTALL_DIR"
+echo "環境変数設定: $ENV_FILE"
 echo "手動起動(対話メニュー): sudo python3 $INSTALL_DIR/src/main.py --cli"
 echo "サービスファイル: $SERVICE_FILE"
 echo ""

@@ -1,50 +1,49 @@
 # 「mDNSプロキシ」_要求仕様
 
-> バージョン: 2 | 更新日時: 2026/06/11 09:21:00
+> バージョン: 3 | 更新日時: 2026/12/26 15:45:00
 
 ## プロジェクト概要・背景
 mDNSはネットワークセグメントを超えないため、各セグメントに配置した「mDNSプロキシ」同士でmDNSテーブルを相互交換し、セグメントを跨いだ名前解決を実現する。
 
 ## プロジェクトの目的
-各ネットワークセグメントに「mDNSプロキシ」を配置し、相互にmDNSテーブルデータを交換してセグメント跨ぎのmDNSを提供する。
+各ネットワークセグメントに「mDNSプロキシ」を配置し、相互にmDNSテーブルデータ（各プロキシサーバ自身のホスト名レコードを含む）を交換してセグメント跨ぎのmDNSおよびLLMNR名前解決を提供する。
 
 ## 対象プラットフォーム
-- ハードウェア: Raspberry Pi Pico（最新モデル想定、Pico標準のWi‑Fi接続を想定）
-- OS/実行形式: MicroPython（Pico版）、Windows用EXE（PyInstallerで生成）
+- ハードウェア: Linuxサーバ（Ubuntu 24.04等）、Raspberry Pi Pico W（WPA3-Personal / WPA2 Wi‑Fi接続対応）、Windows PC
+- OS/実行形式: Python 3（Linux systemdサービス / Windows EXE）、MicroPython（Pico W版）
 - ライセンス: MIT
 
 ## 機能要件
 - アーキテクチャ
-  - 実装言語: MicroPython（Pico）、Python（Windows EXE）
-  - DB: SQLite3
+  - 実装言語: Python 3（Linux / Windows）、MicroPython（Pico W）
+  - DB: SQLite3（WALモード対応、Pico W環境ではアトミック保存対応JSON互換DBエンジンを使用）
 
 - データベース構成
-  - static_DB: 管理者が「検索ホスト名.ini」に記載した対象ホスト名（またはFQDN）を保持
-  - self_DB: static_DB のホスト名について名前解決で得られたIP（IPv4/IPv6）を mDNS hosts 形式で保持・更新
-  - other_DB: 外部 mDNSプロキシから受信した self_DB データを格納
-  - other_proxy_DB: 外部 mDNSプロキシの IP アドレスとトークンを記録・更新
-  - merged_DB: self_DB と other_DB をマージした最終 mDNS レコード（hosts 形式）として利用
+  - `static_hosts`: 管理者が `search_hosts.ini` に記載または同期された対象ホスト名（RFC 1123正規化ベース名）および任意の固定IPv4アドレスを保持
+  - `self_records`: 自ノード自身のホスト名（`self_ip`）、固定指定（`static`）、および一括mDNS解決（`pure_mdns` / フォールバック）で得られた有効LAN IPv4を保持・更新
+  - `other_records`: 外部 mDNSプロキシから認証付き同期で受信したレコードを格納
+  - `other_proxies`: 外部 mDNSプロキシの `node_id`（UUID）、IPアドレス、ポート番号、認証トークンを記録・更新
+  - `merged_records`: `self_records` と `other_records` をサブネット認識優先度（`1: static` > `2: self` > `3: other`）および最新タイムスタンプでマージした最終レコード
 
-- 設定ファイル
-  - 検索ホスト名.ini
-  - システム.ini
-    - 外部 mDNSプロキシ IP アドレス（固定リスト）
-    - 発信トークン接頭語（デフォルト: `mDNSProxy_`。実際のトークンは 接頭語 + MAC アドレス）
-    - 実行間隔（デフォルト: 30秒）
+- 設定ファイルと環境変数
+  - `search_hosts.ini`
+  - `system.ini` および環境変数（環境変数 > INI非空値 > 既定値）
+    - 外部 mDNSプロキシエンドポイント（`MDNS_EXTERNAL_PROXIES` / `external_proxies`）
+    - 発信トークン接頭語（`MDNS_TOKEN_PREFIX` / `token_prefix`、既定 `mDNSProxy_`）および共有シークレット（`MDNS_PROXY_SHARED_SECRET`）
+    - ノード識別ID（`MDNS_NODE_ID` / `node_id`、未指定または空欄時は8文字UUIDを自動生成・永続化）
+    - 実行間隔（`MDNS_INTERVAL` / `interval`）、HTTPポート（`MDNS_PORT` / `port`、既定 `53080`）、TTL（`MDNS_TTL` / `ttl`、既定 `120` 秒）、mDNSドメイン（`MDNS_DOMAIN`、既定 `local`）
 
 - ネットワーク／プロトコル
-  - mDNS 通信（ローカルの mDNS 応答）は従来通り UDP/5353 を使用
-  - プロキシ間のデータ共有は HTTP（TCP/80）を使用（トークン認証を付与）
+  - mDNS 通信は UDP/5353、Windows単一ラベル解決補完の LLMNR 通信は UDP/5355 を使用し、LAN IP変化時のソケット自動再バインド自己修復を備える
+  - プロキシ間のデータ共有は HTTP（既定 TCP/53080）を使用し、全同期エンドポイント（`GET /api/merged-records`, `POST /api/other-records`, `POST /api/static-hosts`）に HMAC-SHA256 署名対応トークン認証を適用
 
 - 動作フロー（実行間隔でループ）
-  1. mDNSプロキシ発見: 設定された固定IPおよび受信した発信トークン（接頭語+MAC）による発見
-  2. static_DB の共有: 発見した全プロキシ間で最新タイムスタンプの static_DB を共有・更新
-  3. self_DB の更新: 最新の static_DB を元に名前解決を行い self_DB を更新
-  4. other_DB の取得: 外部プロキシから self_DB 相当データを取得・other_DB を更新
-  5. mDNS 応答: self_DB と other_DB をマージして merged_DB を作成し、mDNS レコードとして応答。Windowsリゾルバ等の挙動において、ユニキャスト応答だけでは無視・破棄されるケースに対応するため、既存のソケットによる送信元ポート5353でのユニキャスト応答と並行して、mDNS標準のマルチキャスト（224.0.0.251:5353）に対しても同一の応答を同時にブロードキャスト（マルチキャスト送信）する。
+  1. 固定プロキシ同期・整理: `external_proxies` と `other_proxies` を過不足なく同期し、削除済み旧プロキシや自ノード誤登録を除去
+  2. TTL減算・期限切れ削除: 期限切れレコードをクリーンアップ
+  3. 名前解決（DBロック非保持）: 自ノードホスト名登録（`self_ip`）とバッチmDNSクエリ（2.0秒窓一括解決）をDBトランザクション外で実行し、短時間トランザクションで `self_records` を更新
+  4. 双方向データ同期: 認証付き Pull（`GET /api/merged-records`）および Push（`POST /api/other-records`, `POST /api/static-hosts`）を実行し、発祥ノード（`source_type='self'`）レコードの基準TTLを維持
+  5. マージ・応答: `merged_records` を更新し、mDNS（ユニキャスト＋マルチキャスト併用）およびLLMNRで応答
 
-- マージルール
-  - 重複が発生した場合は「タイムスタンプ最新優先」
 
 ## 非機能要件
 - 認証・暗号化

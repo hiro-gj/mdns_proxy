@@ -25,14 +25,41 @@ except ImportError as e:
     print("PCの通常のPython環境で実行しているか確認してください。")
     sys.exit(1)
 
-# 実行中のスクリプトのディレクトリを基準とする
+import secrets
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO = "hiro-gj/mdns_proxy"
+LOCAL_REPO_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
 EXTRACT_DIR = os.path.join(BASE_DIR, "extracted_mdns_proxy")
 
-# 固定キーとIV（16バイト、Pico側のwifi_manager.pyと共通）
-AES_KEY = b"mDNSProxyPicoKey"
-AES_IV  = b"mDNSProxyPico_IV"
+
+def _get_or_create_wifi_secret(target_dir=None) -> str:
+    env_secret = os.environ.get("MDNS_WIFI_AES_KEY", "").strip()
+    if env_secret:
+        return env_secret
+    base = target_dir or BASE_DIR
+    key_path = os.path.join(base, ".wifi_key")
+    if os.path.exists(key_path):
+        with open(key_path, "r", encoding="utf-8") as f:
+            existing = f.read().strip()
+        if existing:
+            return existing
+    generated = secrets.token_urlsafe(32)
+    os.makedirs(base, exist_ok=True)
+    with open(key_path, "w", encoding="utf-8") as f:
+        f.write(generated + "\n")
+    if os.name != "nt" and hasattr(os, "chmod"):
+        try:
+            os.chmod(key_path, 0o600)
+        except Exception:
+            pass
+    print(f"[+] ローカル暗号鍵ファイルを自動生成しました: {key_path}")
+    return generated
+
+
+def _derive_aes_key(target_dir=None) -> bytes:
+    secret = _get_or_create_wifi_secret(target_dir)
+    return hashlib.sha256(secret.encode("utf-8")).digest()[:16]
+
 
 
 # --- Pure Python AES-128 Encryption Implementation ---
@@ -166,15 +193,14 @@ class PureAES128:
         return ciphertext
 
 
-def _decrypt_pure_aes128(ciphertext: bytes, iv: bytes) -> bytes:
+def _decrypt_pure_aes128(aes_key: bytes, ciphertext: bytes, iv: bytes) -> bytes:
     """
     PureAES128 で暗号化されたデータを復号する（相互チェック用）。
     """
-    # 外部ライブラリがある場合はそちらを優先
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-        from cryptography.hazmat.primitives import padding
-        cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(iv))
+
+        cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
         decryptor = cipher.decryptor()
         padded = decryptor.update(ciphertext) + decryptor.finalize()
         pad_len = padded[-1]
@@ -185,13 +211,14 @@ def _decrypt_pure_aes128(ciphertext: bytes, iv: bytes) -> bytes:
     try:
         from Crypto.Cipher import AES
         from Crypto.Util.Padding import unpad
-        cipher = AES.new(AES_KEY, AES.MODE_CBC, iv)
+
+        cipher = AES.new(aes_key, AES.MODE_CBC, iv)
         return unpad(cipher.decrypt(ciphertext), 16)
     except ImportError:
         pass
 
-    # Pure Python fallback: decrypt_cbc を実装
-    pure_aes = PureAES128(AES_KEY)
+    pure_aes = PureAES128(aes_key)
+
     
     # 逆シフト、逆サブバイト、逆ミックスカラムを実装
     inv_s_box = [
@@ -272,128 +299,143 @@ def _decrypt_pure_aes128(ciphertext: bytes, iv: bytes) -> bytes:
     return plaintext[:-pad_len]
 
 
-def encrypt_password(password: str) -> str:
+def encrypt_password(password: str, target_dir: str = None) -> str:
     """
-    AES-128-CBC でパスワードを暗号化し、Base64でエンコードして返す。
-    cryptography や pycryptodome があれば優先し、無ければ PureAES128 を使う。
+    毎回16バイトの暗号学的乱数IVを生成して先頭に付与し、AES-128-CBC + Base64で返す。
     """
-    data = password.encode('utf-8')
-    
-    # 1) Try cryptography library (common on modern PC environments)
+    aes_key = _derive_aes_key(target_dir)
+    iv = os.urandom(16)
+    data = password.encode("utf-8")
+
     try:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
         from cryptography.hazmat.primitives import padding
-        
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
         padder = padding.PKCS7(128).padder()
         padded_data = padder.update(data) + padder.finalize()
-        
-        cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(AES_IV))
+        cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
         encryptor = cipher.encryptor()
         ciphertext = encryptor.update(padded_data) + encryptor.finalize()
-        return base64.b64encode(ciphertext).decode('utf-8')
+        return base64.b64encode(iv + ciphertext).decode("utf-8")
     except ImportError:
         pass
 
-    # 2) Try pycryptodome library
     try:
         from Crypto.Cipher import AES
         from Crypto.Util.Padding import pad
-        
-        cipher = AES.new(AES_KEY, AES.MODE_CBC, AES_IV)
+
+        cipher = AES.new(aes_key, AES.MODE_CBC, iv)
         ciphertext = cipher.encrypt(pad(data, 16))
-        return base64.b64encode(ciphertext).decode('utf-8')
+        return base64.b64encode(iv + ciphertext).decode("utf-8")
     except ImportError:
         pass
 
-    # 3) Fallback to Pure Python AES implementation
-    pure_aes = PureAES128(AES_KEY)
-    ciphertext = pure_aes.encrypt_cbc(data, AES_IV)
-    return base64.b64encode(ciphertext).decode('utf-8')
+    pure_aes = PureAES128(aes_key)
+    ciphertext = pure_aes.encrypt_cbc(data, iv)
+    return base64.b64encode(iv + ciphertext).decode("utf-8")
 
 
-def verify_encrypted_password(password: str, encrypted_b64: str) -> bool:
+def verify_encrypted_password(password: str, encrypted_b64: str, target_dir: str = None) -> bool:
     """
-    暗号化されたパスワードが、Pico側のwifi_manager.pyと同じロジックで復号できるか検証する。
+    暗号化されたパスワード（IV + Ciphertext）が Pico 側 wifi_manager.py と同じ仕様で復号できるか検証する。
     """
     try:
-        ciphertext = base64.b64decode(encrypted_b64)
-        decrypted = _decrypt_pure_aes128(ciphertext, AES_IV)
-        return decrypted.decode('utf-8') == password
+        aes_key = _derive_aes_key(target_dir)
+        raw = base64.b64decode(encrypted_b64)
+        if len(raw) < 32 or (len(raw) % 16) != 0:
+            return False
+        iv, ciphertext = raw[:16], raw[16:]
+        decrypted = _decrypt_pure_aes128(aes_key, ciphertext, iv)
+        return decrypted.decode("utf-8") == password
     except Exception as e:
         print(f"[verify] 暗号化/復号の相互チェックに失敗しました: {e}")
         return False
 
 
-def get_latest_release_url():
-    url = f"https://api.github.com/repos/{REPO}/releases/latest"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+def get_latest_release_url(repo: str):
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": "mDNS-Proxy-Installer/1.0"})
     try:
-        with urllib.request.urlopen(req) as response:
-            data = json.loads(response.read().decode())
-            
-            # アセットからzipファイルを探す
+        with urllib.request.urlopen(req, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
             for asset in data.get("assets", []):
                 if asset.get("name", "").endswith(".zip"):
                     return asset.get("browser_download_url")
-            
-            # アセットがない場合、タグ名からURLを構築
             tag_name = data.get("tag_name")
             if tag_name:
-                return f"https://github.com/{REPO}/releases/download/{tag_name}/mdns_proxy-{tag_name}.zip"
+                return f"https://github.com/{repo}/releases/download/{tag_name}/mdns_proxy-{tag_name}.zip"
     except Exception as e:
         print(f"GitHub APIからの最新リリース情報の取得に失敗しました: {e}")
-    
-    # 最終フォールバック
-    return f"https://github.com/{REPO}/archive/refs/heads/main.zip"
+    return f"https://github.com/{repo}/archive/refs/heads/main.zip"
+
 
 def download_and_extract():
+    if os.path.exists(os.path.join(LOCAL_REPO_ROOT, "src", "main.py")) and not os.environ.get("MDNS_PROXY_REPO"):
+        print(f"[+] 同梱のローカルリポジトリソースを使用します: {LOCAL_REPO_ROOT}")
+        if not os.path.exists(EXTRACT_DIR):
+            os.makedirs(EXTRACT_DIR, exist_ok=True)
+            shutil.copytree(os.path.join(LOCAL_REPO_ROOT, "src"), os.path.join(EXTRACT_DIR, "src"))
+            for fname in ("system.ini", "search_hosts.ini"):
+                src_f = os.path.join(LOCAL_REPO_ROOT, fname)
+                if os.path.exists(src_f):
+                    shutil.copy2(src_f, os.path.join(EXTRACT_DIR, fname))
+        else:
+            # src のみ最新同期し、設定編集済みの system.ini / search_hosts.ini / .wifi_key は保護する
+            dst_src = os.path.join(EXTRACT_DIR, "src")
+            if os.path.exists(dst_src):
+                shutil.rmtree(dst_src)
+            shutil.copytree(os.path.join(LOCAL_REPO_ROOT, "src"), dst_src)
+        return True
+
     if os.path.exists(EXTRACT_DIR):
         choice = input(f"既に展開されたフォルダ '{EXTRACT_DIR}' が存在します。再ダウンロードして上書きしますか？ (y/N): ").strip().lower()
         if choice not in ["y", "yes"]:
             print("既存のフォルダを使用します。ダウンロードと展開をスキップします。")
             return True
-        else:
-            print("既存のフォルダを削除しています...")
-            try:
-                shutil.rmtree(EXTRACT_DIR)
-            except Exception as e:
-                print(f"フォルダの削除中にエラーが発生しました（上書き展開を試みます）: {e}")
+        try:
+            shutil.rmtree(EXTRACT_DIR)
+        except Exception as e:
+            print(f"フォルダの削除中にエラーが発生しました: {e}")
+
+    repo = os.environ.get("MDNS_PROXY_REPO", "").strip()
+    if not repo:
+        print("エラー: リモートダウンロードには環境変数 MDNS_PROXY_REPO (<owner>/<repo>) の設定が必要です。")
+        return False
 
     print("[1/2] ソースコードのダウンロードと展開...")
-    zip_url = get_latest_release_url()
+    zip_url = get_latest_release_url(repo)
     print(f"ダウンロード元: {zip_url}")
-    
-    # URLからファイル名を取得 (例: mdns_proxy-v0.3.2_20260615.zip)
     zip_name = zip_url.split("/")[-1]
     if not zip_name.endswith(".zip"):
         zip_name = "mdns_proxy_latest.zip"
-        
     zip_path = os.path.join(BASE_DIR, zip_name)
-    print(f"保存ファイル名: {zip_path}")
-    
+
     try:
         urllib.request.urlretrieve(zip_url, zip_path)
-        print("ダウンロードが完了しました。")
+        expected_sha = os.environ.get("MDNS_PROXY_ZIP_SHA256", "").strip().lower()
+        if expected_sha:
+            with open(zip_path, "rb") as zf:
+                actual_sha = hashlib.sha256(zf.read()).hexdigest().lower()
+            if actual_sha != expected_sha:
+                os.remove(zip_path)
+                print("エラー: ダウンロードしたZIPのSHA-256ハッシュが一致しません。")
+                return False
     except Exception as e:
         print(f"ダウンロードに失敗しました: {e}")
         return False
 
-    print("ZIPファイルを展開中...")
     try:
-        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+        with zipfile.ZipFile(zip_path, "r") as zip_ref:
             zip_ref.extractall(EXTRACT_DIR)
-        print(f"'{EXTRACT_DIR}' ディレクトリに展開しました。")
-        
-        # 不要になったダウンロード済みのZIPファイルをクリーンアップ
         try:
             os.remove(zip_path)
         except OSError:
             pass
-            
         return True
     except Exception as e:
         print(f"展開に失敗しました: {e}")
         return False
+
 
 def find_target_dir():
     # 展開されたディレクトリを特定する
@@ -425,60 +467,67 @@ def update_wifi_settings(target_dir):
         print(f"エラー: {system_ini_path} が見つかりません。先に準備を完了させてください。")
         return
 
-    # Picoのホスト名設定 (mDNS)
-    print("Picoのホスト名（mDNS、例: pico.local）を設定します。")
+    print("Picoのホスト名（mDNSベース名、例: mdns-pico）を設定します。")
     hostname = input("ホスト名を入力してください (スキップするにはEnter): ").strip()
+    country_default = os.environ.get("MDNS_WIFI_COUNTRY", "JP").strip() or "JP"
+    country = input(f"無線カントリーコードを入力してください (既定 {country_default}): ").strip() or country_default
 
     ssid = input("Wi-Fi SSIDを入力してください: ")
     password = input("Wi-Fi パスワードを入力してください: ")
 
-    # パスワードの暗号化 (AES-128-CBC + Base64)
-    # 従来の Base64 エンコードを AES-128-CBC による可逆な暗号化にアップグレード
-    encoded_password = encrypt_password(password)
+    encoded_password = encrypt_password(password, target_dir=target_dir)
+    if not verify_encrypted_password(password, encoded_password, target_dir=target_dir):
+        print("エラー: Wi-Fiパスワード暗号化の整合性検証に失敗しました。")
+        return
 
-    # system.ini の書き換え
-    # コメント行や既存フォーマットを壊さないようにテキスト置換で処理
     try:
-        with open(system_ini_path, 'r', encoding='utf-8') as f:
+        with open(system_ini_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
 
         new_lines = []
         has_hostname_field = any(line.strip().startswith("mdns_hostname =") for line in lines)
+        has_country_field = any(line.strip().startswith("wifi_country =") for line in lines)
         inserted_hostname = False
+        inserted_country = False
 
         for line in lines:
-            if line.strip().startswith("wifi_ssid ="):
-                # mdns_hostname フィールドが存在せず、wifi_ssid設定行を見つけたら、その前にホスト名設定を挿入する
+            stripped = line.strip()
+            if stripped.startswith("wifi_ssid ="):
+                if not has_country_field and not inserted_country:
+                    new_lines.append(f"wifi_country = {country}\n")
+                    inserted_country = True
                 if not has_hostname_field and hostname and not inserted_hostname:
-                    new_lines.append(f"# ホスト名（Pico用）\n")
                     new_lines.append(f"mdns_hostname = {hostname}\n\n")
                     inserted_hostname = True
                 new_lines.append(f"wifi_ssid = {ssid}\n")
-            elif line.strip().startswith("wifi_password =") or line.strip().startswith("wifi_password_encrypted ="):
+            elif stripped.startswith("wifi_country ="):
+                new_lines.append(f"wifi_country = {country}\n")
+                inserted_country = True
+            elif stripped.startswith("wifi_password =") or stripped.startswith("wifi_password_encrypted ="):
                 new_lines.append(f"wifi_password_encrypted = {encoded_password}\n")
-            elif line.strip().startswith("mdns_hostname ="):
-                if hostname:
-                    new_lines.append(f"mdns_hostname = {hostname}\n")
-                else:
-                    new_lines.append(line)
+            elif stripped.startswith("mdns_hostname ="):
+                new_lines.append(f"mdns_hostname = {hostname}\n" if hostname else line)
                 inserted_hostname = True
             else:
                 new_lines.append(line)
 
-        # 万が一 wifi_ssid = も見つからず挿入されなかった場合、ファイルの末尾に挿入
+        if not inserted_country:
+            new_lines.append(f"\nwifi_country = {country}\n")
         if hostname and not inserted_hostname:
-            new_lines.append(f"\n# ホスト名（Pico用）\nmdns_hostname = {hostname}\n")
+            new_lines.append(f"\nmdns_hostname = {hostname}\n")
 
-        with open(system_ini_path, 'w', encoding='utf-8') as f:
+        with open(system_ini_path, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
 
         print("system.ini の設定を更新しました。")
         if hostname:
             print(f"Hostname (mDNS): {hostname}")
+        print(f"Country: {country}")
         print(f"SSID: {ssid}")
-        print(f"Password (AES-128-CBC + Base64): {encoded_password}")
+        print("Password: [AES-128-CBC (Random IV) 暗号化済み]")
     except Exception as e:
         print(f"system.ini の更新中にエラーが発生しました: {e}")
+
 
 def check_and_install_mpremote():
     # mpremoteが利用可能かチェック
@@ -543,89 +592,107 @@ def check_pico_connection():
         PICO_PORT = None
         return False
 
-def test_wifi_on_pico(ssid: str, encrypted_password_b64: str, timeout: int = 60):
+def _sync_wifi_key_to_pico(target_dir):
+    secret = _get_or_create_wifi_secret(target_dir)
+    key_script = (
+        "with open('.wifi_key', 'w') as f:\n"
+        f"    f.write({repr(secret)} + '\\n')\n"
+    )
+    run_mpremote(["exec", key_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+
+
+def test_wifi_on_pico(ssid: str, encrypted_password_b64: str, target_dir: str = None, country: str = "JP", timeout: int = 20):
     """
-    Pico W上でWi-Fi接続テストを実行する。
-    mpremote経由で接続スクリプトを実行し、接続成功/失敗を判定する。
+    Pico W上でWPA3/WPA2両対応のWi-Fi接続テストを実行する。
     """
     if not check_pico_connection():
         print("Pico Wが接続されていないため、Wi-Fi接続テストをスキップします。")
         return False
 
-    test_script = f'''
+    try:
+        _sync_wifi_key_to_pico(target_dir)
+    except Exception as e:
+        print(f"  [Wi-Fi鍵同期エラー] {e}")
+        return False
+
+    test_script = f"""
+import binascii
 import network
 import time
+import ucryptolib
+try:
+    import hashlib as _hl
+except ImportError:
+    import uhashlib as _hl
 
 SSID = {repr(ssid)}
 PASS_ENC = {repr(encrypted_password_b64)}
+COUNTRY = {repr(country)}
 
-AES_KEY = b"mDNSProxyPicoKey"
-AES_IV  = b"mDNSProxyPico_IV"
+with open('.wifi_key', 'r') as f:
+    secret = f.read().strip()
+key = _hl.sha256(secret.encode('utf-8')).digest()[:16]
+raw = binascii.a2b_base64(PASS_ENC.strip())
+iv, ct = raw[:16], raw[16:]
+pt = ucryptolib.aes(key, 2, iv).decrypt(ct)
+pad_len = pt[-1]
+decoded = pt[:-pad_len].decode('utf-8')
 
-def pkcs7_unpad(data):
-    if not data:
-        raise ValueError("Data is empty")
-    pad_len = data[-1]
-    if pad_len < 1 or pad_len > 16:
-        raise ValueError("Invalid padding length")
-    for i in range(len(data) - pad_len, len(data)):
-        if data[i] != pad_len:
-            raise ValueError("Invalid padding byte")
-    return data[:-pad_len]
-
-def decrypt_password(enc_password_b64):
-    import binascii
+if COUNTRY and hasattr(network, 'country'):
     try:
-        enc_data = binascii.a2b_base64(enc_password_b64)
+        network.country(COUNTRY)
     except Exception:
-        return enc_password_b64
-    try:
-        import ucryptolib
-        cipher = ucryptolib.aes(AES_KEY, 2, AES_IV)
-        decrypted_padded = cipher.decrypt(enc_data)
-        decrypted = pkcs7_unpad(decrypted_padded)
-        return decrypted.decode('utf-8')
-    except Exception:
-        try:
-            return enc_data.decode('utf-8')
-        except Exception:
-            return enc_password_b64
+        pass
 
 wlan = network.WLAN(network.STA_IF)
 wlan.active(False)
-time.sleep(2)
+time.sleep(1)
 wlan.active(True)
 try:
     wlan.config(pm=0xa11140)
 except Exception:
     pass
+time.sleep(1)
 
-decoded = decrypt_password(PASS_ENC)
-wlan.connect(SSID, decoded)
+modes = []
+if hasattr(wlan, 'SEC_WPA2_WPA3'):
+    modes.append(('SEC_WPA2_WPA3', {{'security': wlan.SEC_WPA2_WPA3}}))
+if hasattr(wlan, 'SEC_WPA3'):
+    modes.append(('SEC_WPA3', {{'security': wlan.SEC_WPA3}}))
+modes.append(('DEFAULT_WPA2', {{}}))
 
-timeout = {timeout}
-while not wlan.isconnected() and timeout > 0:
-    time.sleep(1)
-    timeout -= 1
-
-if wlan.isconnected():
-    print("WIFI_OK:", wlan.ifconfig()[0])
+for m_name, kw in modes:
+    try:
+        wlan.disconnect()
+        time.sleep(0.5)
+    except Exception:
+        pass
+    try:
+        wlan.connect(SSID, decoded, **kw)
+    except TypeError:
+        wlan.connect(SSID, decoded)
+    waited = 0
+    while not wlan.isconnected() and waited < {timeout}:
+        if wlan.status() < 0:
+            break
+        time.sleep(0.5)
+        waited += 0.5
+    if wlan.isconnected():
+        print('WIFI_OK:', wlan.ifconfig()[0], m_name)
+        break
 else:
-    print("WIFI_FAIL")
-'''
-    print("Pico W上でWi-Fi接続テストを実行しています...")
+    print('WIFI_FAIL')
+"""
+    print("Pico W上でWi-Fi接続テスト（WPA3/WPA2対応）を実行しています...")
     try:
         result = run_mpremote(["exec", test_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         output = result.stdout + result.stderr
         if "WIFI_OK:" in output:
-            ip = output.split("WIFI_OK:")[1].strip().split()[0]
-            print(f"  [Wi-Fi接続テスト成功] Pico WのIP: {ip}")
+            info = output.split("WIFI_OK:")[1].strip().splitlines()[0]
+            print(f"  [Wi-Fi接続テスト成功] Pico W: {info}")
             return True
-        else:
-            print("  [Wi-Fi接続テスト失敗] Pico WはWi-Fiに接続できませんでした。")
-            if "WIFI_FAIL" in output:
-                print("  ヒント: SSIDまたはパスワードを確認してください。")
-            return False
+        print("  [Wi-Fi接続テスト失敗] Pico WはWi-Fiに接続できませんでした。")
+        return False
     except Exception as e:
         print(f"  [Wi-Fi接続テストエラー] {e}")
         return False
@@ -644,27 +711,18 @@ def upload_to_pico(target_dir):
         return
 
     print("Raspberry Pi Pico Wにファイルを転送しています...")
-
-    # src内のすべての .py ファイルを取得
     py_files = glob.glob(os.path.join(src_dir, "**", "*.py"), recursive=True)
 
     try:
-        # 1. Pythonファイルの転送 (ルート直下に配置)
         for py_file in py_files:
             rel_path = os.path.relpath(py_file, src_dir)
-            # サブディレクトリ構造がある場合、Pico側でもディレクトリを作成
             remote_path = rel_path.replace(os.sep, "/")
             remote_dir = os.path.dirname(remote_path)
-            
             if remote_dir:
-                # ディレクトリ作成を試みる (mpremote fs mkdir)
-                # エラーが出ても既存ディレクトリの場合は無視して進む
                 run_mpremote(["fs", "mkdir", remote_dir], stderr=subprocess.PIPE)
-            
             print(f"転送中: {py_file} -> :{remote_path}")
             run_mpremote(["fs", "cp", py_file, f":{remote_path}"], check=True)
 
-        # 2. INIファイルの転送
         for ini_file in [system_ini_path, search_hosts_path]:
             if os.path.exists(ini_file):
                 filename = os.path.basename(ini_file)
@@ -673,22 +731,18 @@ def upload_to_pico(target_dir):
             else:
                 print(f"警告: {ini_file} が見つかりません。転送をスキップします。")
 
+        _sync_wifi_key_to_pico(target_dir)
+        print("転送中: Wi-Fi復号鍵 -> :.wifi_key")
         print("アップロードが完了しました！")
     except subprocess.CalledProcessError as e:
         print(f"\n[エラー] ファイル転送中にエラーが発生しました: {e}")
-        
-        # ポート占有や一般的なエラーのヒントを表示
-        print("\n" + "="*60)
+        print("\n" + "=" * 60)
         print("【トラブルシューティング：転送エラーへの対策】")
-        print("Raspberry Pi Pico W のシリアルポートが占有されている可能性があります。")
-        print("以下の項目を確認し、改善したのち再度アップロード(2番)をお試しください：")
-        print("1. VS Codeの「MicroPico」拡張機能などのPico連携アドオンが有効な場合、")
-        print("   シリアル接続を切断（Disconnect）するか、VS Codeを一度閉じてください。")
-        print("2. Thonny やその他のシリアルモニター（Tera Term、PuTTYなど）が")
-        print("   起動してPicoと通信している場合は、それらのアプリを終了してください。")
-        print("="*60 + "\n")
+        print("Raspberry Pi Pico W のシリアルポートが他プロセスに占有されていないか確認してください。")
+        print("=" * 60 + "\n")
     except Exception as e:
         print(f"予期しないエラーが発生しました: {e}")
+
 
 def main():
     print("=============================================")
@@ -725,25 +779,30 @@ def main():
         elif choice == "2":
             upload_to_pico(target_dir)
         elif choice == "3":
-            # system.ini から設定を読み出してテスト
             system_ini_path = os.path.join(target_dir, "system.ini")
             test_ssid = None
             test_pass = None
+            test_country = os.environ.get("MDNS_WIFI_COUNTRY", "JP").strip() or "JP"
             if os.path.exists(system_ini_path):
                 try:
-                    with open(system_ini_path, 'r', encoding='utf-8') as f:
+                    with open(system_ini_path, "r", encoding="utf-8") as f:
                         for line in f:
                             line = line.strip()
                             if line.startswith("wifi_ssid ="):
                                 test_ssid = line.split("=", 1)[1].strip()
                             elif line.startswith("wifi_password_encrypted ="):
                                 test_pass = line.split("=", 1)[1].strip()
+                            elif line.startswith("wifi_country ="):
+                                val_c = line.split("=", 1)[1].strip()
+                                if val_c:
+                                    test_country = val_c
                 except Exception:
                     pass
             if test_ssid and test_pass:
-                test_wifi_on_pico(test_ssid, test_pass)
+                test_wifi_on_pico(test_ssid, test_pass, target_dir=target_dir, country=test_country)
             else:
                 print("Wi-Fi設定が未入力です。先に「1) 無線LANの設定」を行ってください。")
+
         elif choice in ["q", "quit", "exit"]:
             print("プログラムを終了します。")
             break

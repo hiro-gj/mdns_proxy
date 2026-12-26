@@ -16,36 +16,44 @@ mDNS(Team)Proxyは、ネットワークセグメントを跨いだmDNS名前解�
 各環境への導入時、これらは共通の設定ファイルとして使用されます。
 
 ### system.ini
-システム全体の動作設定やネットワーク設定を定義します。
+システム全体の動作設定やネットワーク設定を定義します。すべての主要設定は環境変数による上書きに対応しています（環境変数 > INI非空値 > 既定値）。
 
 ```ini
 [system]
-# 実行間隔（秒）
+# 実行間隔（秒）（環境変数: MDNS_INTERVAL）
 interval = 10
-# 発信トークン接頭語
+# 発信トークン接頭語（環境変数: MDNS_TOKEN_PREFIX）
 token_prefix = mDNSProxy_
-# HTTP待ち受けポート
-port = 80
-# TTL初期値（秒）
+# HTTP待ち受けポート（環境変数: MDNS_PORT）
+port = 53080
+# TTL初期値（秒）（環境変数: MDNS_TTL）
 ttl = 120
-# ノード識別ID（複数サーバで重複しない値となる）
-# 初回起動時に自動生成されるため手動記入不要
+# ノード識別ID（空欄時は初回起動時に8文字UUIDを自動生成・永続化。環境変数: MDNS_NODE_ID）
 node_id =
 
 [network]
-# 外部mDNSプロキシIPアドレスとポート（カンマ区切りで複数指定可能）
-# 中継・収束方式に対応しており、フルメッシュで到達できない環境でも中継可能なプロキシを定義することで、全ノード間で自動同期されます
-external_proxies = 192.168.1.10:53080,192.168.2.10:53080
+# 外部mDNSプロキシIPアドレスとポート（カンマ区切り。環境変数: MDNS_EXTERNAL_PROXIES）
+external_proxies =
 
-# Wi-Fi設定（Raspberry Pi Pico W用）
-wifi_ssid = your_wifi_ssid
-# Wi-Fiパスワード(mDNS-Proxy-RasPiPicoW-Installer.py を使用して暗号化生成・設定します)
-wifi_password_encrypted = 
-
-# デバイスのホスト名（Raspberry Pi Pico W用）
-# 空欄の場合、初回起動時にMACアドレスから自動生成されます
-hostname =  
+# Wi-Fi設定（Raspberry Pi Pico W用、WPA3-Personal / WPA2 両対応）
+wifi_country = JP
+mdns_hostname =
+wifi_ssid =
+# Wi-Fiパスワード（mDNS-Proxy-RasPiPicoW-Installer.py により .wifi_key / MDNS_WIFI_AES_KEY とランダムIVで暗号化）
+wifi_password_encrypted =
+hostname =
 ```
+
+### 主な環境変数一覧
+- `MDNS_PROXY_REPO`: インストーラが参照するGitHubリポジトリ識別子（`<owner>/<repo>`）
+- `MDNS_PROXY_ZIP_SHA256`: リリースZIPダウンロード時のSHA-256整合性検証ハッシュ（任意）
+- `MDNS_PROXY_INSTALL_DIR`: Linuxインストール先（既定: `/opt/mdns_proxy`）
+- `MDNS_PROXY_SHARED_SECRET`: プロキシ間API通信のHMAC-SHA256共有シークレット（`/etc/default/mdns_proxy` 等で設定）
+- `MDNS_DOMAIN`: mDNS対象ドメインラベル（既定: `local`）
+- `MDNS_HOSTNAME` / `MDNS_DEFAULT_HOSTNAME`: 自ノードmDNSホスト名 / フォールバック名
+- `MDNS_ROUTE_PROBE_HOST` / `MDNS_ROUTE_PROBE_PORT`: 送出IF判定用のUDP非送信connect先
+- `MDNS_WIFI_AES_KEY` / `MDNS_WIFI_COUNTRY`: Pico W 用 Wi-Fi 暗号鍵パスフレーズ / カントリーコード
+
 
 ### search_hosts.ini
 検索対象とするローカルホスト名、またはローカルFQDNのリストを定義します。
