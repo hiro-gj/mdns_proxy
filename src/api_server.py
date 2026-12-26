@@ -1,315 +1,355 @@
-import threading
-import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import socketserver
+import json
+import sys
+import threading
+
+from config import get_cfg_non_empty, get_env, get_int_cfg, is_valid_lan_ipv4, normalize_hostname
+from logger_config import logger
+import mdns_server
+
+try:
+    from http.server import ThreadingHTTPServer as ProxyHTTPServer
+except ImportError:
+    ProxyHTTPServer = HTTPServer
+
+MAX_BODY_BYTES = 262144
+MAX_RECORDS_PER_REQUEST = 500
+
+
+def _const_time_eq(a_str, b_str):
+    if not isinstance(a_str, str) or not isinstance(b_str, str):
+        return False
+    a = a_str.encode("utf-8")
+    b = b_str.encode("utf-8")
+    if len(a) != len(b):
+        return False
+    diff = 0
+    for x, y in zip(a, b):
+        diff |= x ^ y
+    return diff == 0
+
+
+def _hmac_sha256_hex(key_bytes, msg_bytes):
+    try:
+        import hashlib
+        import hmac as _std_hmac
+
+        return _std_hmac.new(key_bytes, msg_bytes, hashlib.sha256).hexdigest()
+    except ImportError:
+        try:
+            import hashlib as _hl
+        except ImportError:
+            import uhashlib as _hl
+        import binascii
+
+        block_size = 64
+        if len(key_bytes) > block_size:
+            key_bytes = _hl.sha256(key_bytes).digest()
+        key_padded = key_bytes + b"\x00" * (block_size - len(key_bytes))
+        o_key_pad = bytes((b ^ 0x5C) for b in key_padded)
+        i_key_pad = bytes((b ^ 0x36) for b in key_padded)
+        inner = _hl.sha256(i_key_pad + msg_bytes).digest()
+        outer = _hl.sha256(o_key_pad + inner).digest()
+        return binascii.hexlify(outer).decode("utf-8")
+
+
+def _clean_node_id(raw_id):
+    if not isinstance(raw_id, str):
+        return None
+    s = raw_id.strip()
+    if not s or len(s) > 64:
+        return None
+    for ch in s:
+        is_ok = ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch == "-"
+        if not is_ok:
+            return None
+    return s
+
+
+def build_auth_token(sys_config, node_id):
+    prefix = get_cfg_non_empty(sys_config, "system", "token_prefix", env_key="MDNS_TOKEN_PREFIX", fallback="mDNSProxy_")
+    secret = get_cfg_non_empty(sys_config, "system", "shared_secret", env_key="MDNS_PROXY_SHARED_SECRET")
+    host = mdns_server.get_my_canonical_hostname(sys_config)
+    base = f"{prefix}{host}_{node_id}"
+    if secret:
+        sig = _hmac_sha256_hex(secret.encode("utf-8"), base.encode("utf-8"))[:24]
+        return f"{base}_{sig}"
+    return base
+
+
+def verify_auth_header(auth_header, sys_config):
+    if not auth_header or not isinstance(auth_header, str) or not auth_header.startswith("Token "):
+        return False, None
+    token = auth_header[6:].strip()
+    prefix = get_cfg_non_empty(sys_config, "system", "token_prefix", env_key="MDNS_TOKEN_PREFIX", fallback="mDNSProxy_")
+    if not token.startswith(prefix):
+        return False, None
+    secret = get_cfg_non_empty(sys_config, "system", "shared_secret", env_key="MDNS_PROXY_SHARED_SECRET")
+    if secret:
+        parts = token.rsplit("_", 1)
+        if len(parts) != 2:
+            return False, None
+        base, recv_sig = parts
+        expected = _hmac_sha256_hex(secret.encode("utf-8"), base.encode("utf-8"))[:24]
+        if not _const_time_eq(recv_sig, expected):
+            return False, None
+        rest = base[len(prefix) :]
+        node_parts = rest.rsplit("_", 1)
+        return True, _clean_node_id(node_parts[-1]) if len(node_parts) == 2 else None
+    rest = token[len(prefix) :]
+    node_parts = rest.rsplit("_", 1)
+    return True, _clean_node_id(node_parts[-1]) if len(node_parts) == 2 else None
+
+
+def upsert_sender_proxy(cursor, sender_node_id, client_ip, sender_port, token):
+    """LIKE 前方一致バグや UNIQUE 制約衝突を起こさず安全に送信元プロキシを特定・更新する"""
+    proxy_id = None
+    existing_node_id = None
+    clean_id = _clean_node_id(sender_node_id)
+
+    if clean_id:
+        cursor.execute("SELECT proxy_id, node_id FROM other_proxies WHERE node_id = ?", (clean_id,))
+        row = cursor.fetchone()
+        if row:
+            proxy_id, existing_node_id = row[0], row[1]
+
+    cursor.execute(
+        "SELECT proxy_id, node_id FROM other_proxies WHERE ip_address = ? AND port = ?",
+        (client_ip, sender_port),
+    )
+    ip_row = cursor.fetchone()
+
+    if proxy_id and ip_row and ip_row[0] != proxy_id:
+        dup_id = ip_row[0]
+        cursor.execute("UPDATE other_records SET source_proxy_id = ? WHERE source_proxy_id = ?", (proxy_id, dup_id))
+        cursor.execute("DELETE FROM other_proxies WHERE proxy_id = ?", (dup_id,))
+    elif not proxy_id and ip_row:
+        proxy_id, existing_node_id = ip_row[0], ip_row[1]
+
+    final_node_id = clean_id if clean_id else _clean_node_id(existing_node_id)
+    if proxy_id:
+        cursor.execute(
+            "UPDATE other_proxies SET node_id=?, ip_address=?, port=?, token=?, last_seen=CURRENT_TIMESTAMP, is_active=1 WHERE proxy_id=?",
+            (final_node_id, client_ip, sender_port, token, proxy_id),
+        )
+        return proxy_id
+
+    cursor.execute(
+        "INSERT INTO other_proxies (node_id, ip_address, port, token, discovery_method, is_active) VALUES (?, ?, ?, ?, 'token', 1)",
+        (final_node_id, client_ip, sender_port, token),
+    )
+    return cursor.lastrowid
+
 
 class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        logger.debug(f"[API HTTP] {self.client_address[0]} - {fmt % args}")
+
+    def _send_json(self, status_code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_auth(self):
+        auth_header = self.headers.get("Authorization")
+        ok, token_node_id = verify_auth_header(auth_header, self.server.sys_config)
+        if not ok:
+            logger.warning(f"[API Security] Unauthorized access rejected from {self.client_address[0]} on {self.path}")
+            self.send_error(401, "Unauthorized")
+            return False, None, None
+        token = auth_header[6:].strip()
+        return True, token, token_node_id
+
     def do_GET(self):
-        if self.path == '/api/merged-records':
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            
+        if self.path != "/api/merged-records":
+            self.send_error(404, "Not Found")
+            return
+
+        if get_env("MDNS_ALLOW_UNAUTH_GET") != "1":
+            ok, _token, _node_id = self._check_auth()
+            if not ok:
+                return
+
+        try:
             with self.server.db.connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('SELECT hostname, ip_address, record_type, ttl FROM merged_records')
+                cursor.execute("SELECT hostname, ip_address, record_type, ttl, source_type FROM merged_records")
                 records = [
-                    {"hostname": row[0], "ip_address": row[1], "record_type": row[2], "ttl": row[3]}
+                    {
+                        "hostname": row[0],
+                        "ip_address": row[1],
+                        "record_type": row[2],
+                        "ttl": row[3],
+                        "source_type": row[4],
+                    }
                     for row in cursor.fetchall()
                 ]
-            
-            self.wfile.write(json.dumps(records).encode())
-        else:
-            self.send_error(404, "File Not Found")
+            self._send_json(200, records)
+        except Exception as e:
+            logger.error(f"[API Server] GET /api/merged-records error from {self.client_address[0]}: {e}")
+            self.send_error(500, "Internal Server Error")
 
-    def _get_node_id_from_token(self, token):
-        # Token format: mDNSProxy_<hostname>_<node_id>
-        parts = token.split('_')
-        if len(parts) >= 3:
-            return parts[-1]
-        return None
 
     def do_POST(self):
         import scheduler
-        
-        # 自ノードIDの取得
-        my_node_id = scheduler._get_node_id(self.server.sys_config)
 
-        if self.path == '/api/other-records':
-            content_length = int(self.headers.get('Content-Length', 0))
-            post_data = self.rfile.read(content_length)
-            
-            # トークン認証(簡易)
-            auth_header = self.headers.get('Authorization')
-            if not auth_header or not auth_header.startswith('Token '):
-                self.send_error(401, "Unauthorized")
-                return
-            
-            token = auth_header.split(' ')[1]
-            
-            # 送信元のノードIDとポートを取得
-            sender_node_id = self.headers.get('X-Sender-Node-ID')
-            if not sender_node_id:
-                sender_node_id = self._get_node_id_from_token(token)
-                
-            sender_port_str = self.headers.get('X-Sender-Port')
-            try:
-                sender_port = int(sender_port_str) if sender_port_str else 53080
-            except ValueError:
-                sender_port = 53080
-
-            # 自ノード判定：自ノードからのPOSTは無視して成功レスポンス
-            if sender_node_id and sender_node_id == my_node_id:
-                self.send_response(201)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "success", "message": "Ignored self loopback"}).encode())
-                return
-
-            try:
-                data = json.loads(post_data)
-                import dns_resolver
-                
-                # DB更新
-                with self.server.db.connection() as conn:
-                    cursor = conn.cursor()
-                    # 外部プロキシIDの取得/登録
-                    proxy_id = None
-                    
-                    # 1. 最初に sender_node_id で検索する（node_id 制約違反を防止）
-                    if sender_node_id:
-                        cursor.execute('SELECT proxy_id FROM other_proxies WHERE node_id = ?', (sender_node_id,))
-                        row = cursor.fetchone()
-                        if row:
-                            proxy_id = row[0]
-                            cursor.execute(
-                                '''
-                                UPDATE other_proxies 
-                                SET ip_address = ?, port = ?, token = ?, last_seen = CURRENT_TIMESTAMP, is_active = 1
-                                WHERE proxy_id = ?
-                                ''',
-                                (self.client_address[0], sender_port, token, proxy_id)
-                            )
-
-                    # 2. sender_node_id でヒットしなかった場合、同一 IPアドレス・ポートでの検索を試みる
-                    if not proxy_id:
-                        cursor.execute(
-                            '''
-                            SELECT proxy_id FROM other_proxies 
-                            WHERE ip_address = ? OR ip_address = ? OR ip_address LIKE ?
-                            ''', 
-                            (self.client_address[0], f"{self.client_address[0]}:{sender_port}", f"{self.client_address[0]}%")
-                        )
-                        ip_row = cursor.fetchone()
-                        if ip_row:
-                            proxy_id = ip_row[0]
-                            cursor.execute(
-                                '''
-                                UPDATE other_proxies 
-                                SET node_id = ?, ip_address = ?, port = ?, token = ?, last_seen = CURRENT_TIMESTAMP, is_active = 1
-                                WHERE proxy_id = ?
-                                ''',
-                                (sender_node_id, self.client_address[0], sender_port, token, proxy_id)
-                            )
-
-                    # 3. それでもヒットしなかった場合、token で検索する
-                    if not proxy_id:
-                        cursor.execute('SELECT proxy_id FROM other_proxies WHERE token = ?', (token,))
-                        row = cursor.fetchone()
-                        if row:
-                            proxy_id = row[0]
-                            cursor.execute(
-                                '''
-                                UPDATE other_proxies 
-                                SET node_id = ?, ip_address = ?, port = ?, last_seen = CURRENT_TIMESTAMP, is_active = 1
-                                WHERE proxy_id = ?
-                                ''',
-                                (sender_node_id, self.client_address[0], sender_port, proxy_id)
-                            )
-                        else:
-                            cursor.execute(
-                                '''
-                                INSERT INTO other_proxies (node_id, ip_address, port, token, discovery_method) 
-                                VALUES (?, ?, ?, ?, ?)
-                                ''',
-                                (sender_node_id, self.client_address[0], sender_port, token, 'token')
-                            )
-                            proxy_id = cursor.lastrowid
-                    
-                    # 既存の other_records は、該当するプロキシから送られてきた最新のレコードで完全に上書き（置き換え）
-                    cursor.execute('DELETE FROM other_records WHERE source_proxy_id = ?', (proxy_id,))
-                    
-                    for record in data.get('records', []):
-                        # ループバックアドレスの除外
-                        if dns_resolver.is_loopback(record['ip_address']):
-                            continue
-                        ttl_val = record.get('ttl')
-                        if ttl_val is None or not isinstance(ttl_val, int) or ttl_val < 0:
-                            ttl_val = 120
-                        cursor.execute(
-                            '''
-                            INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl)
-                            VALUES (?, ?, ?, ?, ?)
-                            ''',
-                            (proxy_id, record['hostname'], record['ip_address'], record.get('record_type', 'A'), ttl_val)
-                        )
-                    
-                # 受信直後にマージ更新を実行
-                scheduler._merge_records(self.server.db)
-
-                self.send_response(201)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "success"}).encode())
-
-            except Exception as e:
-                self.send_error(400, f"Bad Request: {str(e)}")
-
-        elif self.path == '/api/static-hosts':
-            content_length = int(self.headers.get('Content-Length', 0))
-            post_data = self.rfile.read(content_length)
-            
-            auth_header = self.headers.get('Authorization')
-            if not auth_header or not auth_header.startswith('Token '):
-                self.send_error(401, "Unauthorized")
-                return
-            
-            token = auth_header.split(' ')[1]
-            
-            sender_node_id = self.headers.get('X-Sender-Node-ID')
-            if not sender_node_id:
-                sender_node_id = self._get_node_id_from_token(token)
-
-            sender_port_str = self.headers.get('X-Sender-Port')
-            try:
-                sender_port = int(sender_port_str) if sender_port_str else 53080
-            except ValueError:
-                sender_port = 53080
-
-            if sender_node_id and sender_node_id == my_node_id:
-                self.send_response(201)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "success", "message": "Ignored self loopback"}).encode())
-                return
-
-            try:
-                data = json.loads(post_data)
-                
-                with self.server.db.connection() as conn:
-                    cursor = conn.cursor()
-                    
-                    # 外部プロキシIDの取得/登録（必要に応じて）
-                    proxy_id = None
-                    
-                    # 1. 最初に sender_node_id で検索する（node_id 制約違反を防止）
-                    if sender_node_id:
-                        cursor.execute('SELECT proxy_id FROM other_proxies WHERE node_id = ?', (sender_node_id,))
-                        row = cursor.fetchone()
-                        if row:
-                            proxy_id = row[0]
-                            cursor.execute(
-                                '''
-                                UPDATE other_proxies 
-                                SET ip_address = ?, port = ?, token = ?, last_seen = CURRENT_TIMESTAMP, is_active = 1
-                                WHERE proxy_id = ?
-                                ''',
-                                (self.client_address[0], sender_port, token, proxy_id)
-                            )
-
-                    # 2. sender_node_id でヒットしなかった場合、同一 IPアドレス・ポートでの検索を試みる
-                    if not proxy_id:
-                        cursor.execute(
-                            '''
-                            SELECT proxy_id FROM other_proxies 
-                            WHERE ip_address = ? OR ip_address = ? OR ip_address LIKE ?
-                            ''', 
-                            (self.client_address[0], f"{self.client_address[0]}:{sender_port}", f"{self.client_address[0]}%")
-                        )
-                        ip_row = cursor.fetchone()
-                        if ip_row:
-                            proxy_id = ip_row[0]
-                            cursor.execute(
-                                '''
-                                UPDATE other_proxies 
-                                SET node_id = ?, ip_address = ?, port = ?, token = ?, last_seen = CURRENT_TIMESTAMP, is_active = 1
-                                WHERE proxy_id = ?
-                                ''',
-                                (sender_node_id, self.client_address[0], sender_port, token, proxy_id)
-                            )
-
-                    # 3. それでもヒットしなかった場合、token で検索する
-                    if not proxy_id:
-                        cursor.execute('SELECT proxy_id FROM other_proxies WHERE token = ?', (token,))
-                        row = cursor.fetchone()
-                        if row:
-                            proxy_id = row[0]
-                            cursor.execute(
-                                '''
-                                UPDATE other_proxies 
-                                SET node_id = ?, ip_address = ?, port = ?, last_seen = CURRENT_TIMESTAMP, is_active = 1
-                                WHERE proxy_id = ?
-                                ''',
-                                (sender_node_id, self.client_address[0], sender_port, proxy_id)
-                            )
-                        else:
-                            cursor.execute(
-                                '''
-                                INSERT INTO other_proxies (node_id, ip_address, port, token, discovery_method) 
-                                VALUES (?, ?, ?, ?, ?)
-                                ''',
-                                (sender_node_id, self.client_address[0], sender_port, token, 'token')
-                            )
-
-                    # 既存の static_hosts を取得
-                    cursor.execute('SELECT hostname FROM static_hosts')
-                    existing_hosts = set(r[0] for r in cursor.fetchall())
-                    
-                    for host_data in data.get('hosts', []):
-                        hostname = host_data.get('hostname')
-                        if hostname and hostname not in existing_hosts:
-                            cursor.execute(
-                                'INSERT INTO static_hosts (hostname) VALUES (?)',
-                                (hostname,)
-                            )
-                            existing_hosts.add(hostname)
-
-                self.send_response(201)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "success"}).encode())
-
-            except Exception as e:
-                self.send_error(400, f"Bad Request: {str(e)}")
-
-        else:
+        if self.path not in ("/api/other-records", "/api/static-hosts"):
             self.send_error(404, "Not Found")
+            return
 
-from logger_config import logger
+        ok, token, token_node_id = self._check_auth()
+        if not ok:
+            return
 
-def start_server(db, sys_config, port=80):
-    import sys
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            content_length = -1
+
+        if content_length <= 0 or content_length > MAX_BODY_BYTES:
+            logger.warning(
+                f"[API Security] Invalid Content-Length ({content_length}) from {self.client_address[0]} on {self.path}"
+            )
+            self.send_error(413 if content_length > MAX_BODY_BYTES else 400, "Invalid Payload Size")
+            return
+
+        post_data = self.rfile.read(content_length)
+        my_node_id = scheduler._get_node_id(self.server.sys_config)
+        header_node_id = _clean_node_id(self.headers.get("X-Sender-Node-ID"))
+        sender_node_id = header_node_id or token_node_id
+
+        sender_port_str = self.headers.get("X-Sender-Port")
+        try:
+            sender_port = int(sender_port_str) if sender_port_str else 53080
+            if sender_port < 1 or sender_port > 65535:
+                sender_port = 53080
+        except ValueError:
+            sender_port = 53080
+
+        if sender_node_id and sender_node_id == my_node_id:
+            self._send_json(201, {"status": "success", "message": "Ignored self loopback"})
+            return
+
+        try:
+            data = json.loads(post_data.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON root must be an object")
+        except Exception as e:
+            logger.warning(f"[API Security] Malformed JSON from {self.client_address[0]} on {self.path}: {e}")
+            self.send_error(400, "Bad Request")
+            return
+
+        if self.path == "/api/other-records":
+            self._handle_post_other_records(data, sender_node_id, sender_port, token)
+        else:
+            self._handle_post_static_hosts(data, sender_node_id, sender_port, token)
+
+
+    def _handle_post_other_records(self, data, sender_node_id, sender_port, token):
+        import scheduler
+
+        raw_records = data.get("records", [])
+        if not isinstance(raw_records, list) or len(raw_records) > MAX_RECORDS_PER_REQUEST:
+            logger.warning(f"[API Security] Invalid records list from {self.client_address[0]}")
+            self.send_error(400, "Bad Request")
+            return
+
+        default_ttl = get_int_cfg(
+            self.server.sys_config, "system", "ttl", env_key="MDNS_TTL", fallback=120, min_val=10, max_val=86400
+        )
+        my_lan_ips = set(mdns_server._get_my_lan_ips(self.server.sys_config))
+        my_host = mdns_server.get_my_canonical_hostname(self.server.sys_config)
+        validated_records = []
+        for rec in raw_records:
+            if not isinstance(rec, dict):
+                continue
+            norm_host = normalize_hostname(rec.get("hostname"), self.server.sys_config)
+            ip_val = rec.get("ip_address")
+            if not norm_host or not is_valid_lan_ipv4(ip_val):
+                logger.warning(f"[API Security] Rejected invalid record from {self.client_address[0]}: {rec!r}")
+                continue
+            clean_ip = ip_val.strip()
+            if norm_host == my_host or clean_ip in my_lan_ips:
+                continue
+            rtype = rec.get("record_type", "A")
+            if rtype not in ("A", "AAAA"):
+                rtype = "A"
+            ttl_val = scheduler.normalize_synced_ttl(rec, default_ttl=default_ttl)
+            validated_records.append((norm_host, clean_ip, rtype, ttl_val))
+
+        try:
+            with self.server.db.connection() as conn:
+                cursor = conn.cursor()
+                proxy_id = upsert_sender_proxy(cursor, sender_node_id, self.client_address[0], sender_port, token)
+                cursor.execute("DELETE FROM other_records WHERE source_proxy_id = ?", (proxy_id,))
+                for nh, cip, rt, tv in validated_records:
+                    cursor.execute(
+                        "INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl) VALUES (?, ?, ?, ?, ?)",
+                        (proxy_id, nh, cip, rt, tv),
+                    )
+                conn.commit()
+            scheduler._merge_records(self.server.db, self.server.sys_config)
+            self._send_json(201, {"status": "success"})
+        except Exception as e:
+            logger.error(f"[API Server] DB error in /api/other-records from {self.client_address[0]}: {e}")
+            self.send_error(400, "Bad Request")
+
+    def _handle_post_static_hosts(self, data, sender_node_id, sender_port, token):
+        raw_hosts = data.get("hosts", [])
+        if not isinstance(raw_hosts, list) or len(raw_hosts) > MAX_RECORDS_PER_REQUEST:
+            logger.warning(f"[API Security] Invalid hosts list from {self.client_address[0]}")
+            self.send_error(400, "Bad Request")
+            return
+
+        valid_hosts = []
+        for item in raw_hosts:
+            if not isinstance(item, dict):
+                continue
+            nh = normalize_hostname(item.get("hostname"), self.server.sys_config)
+            if nh and nh not in valid_hosts:
+                valid_hosts.append(nh)
+
+        try:
+            with self.server.db.connection() as conn:
+                cursor = conn.cursor()
+                upsert_sender_proxy(cursor, sender_node_id, self.client_address[0], sender_port, token)
+                cursor.execute("SELECT hostname FROM static_hosts")
+                existing_hosts = set(r[0] for r in cursor.fetchall())
+                for nh in valid_hosts:
+                    if nh not in existing_hosts:
+                        cursor.execute("INSERT INTO static_hosts (hostname) VALUES (?)", (nh,))
+                        existing_hosts.add(nh)
+                conn.commit()
+            self._send_json(201, {"status": "success"})
+        except Exception as e:
+            logger.error(f"[API Server] DB error in /api/static-hosts from {self.client_address[0]}: {e}")
+            self.send_error(400, "Bad Request")
+
+
+def start_server(db, sys_config, port=53080):
     try:
-        server = HTTPServer(('', port), mDNSProxyAPIHandler)
-        server.db = db
-        server.sys_config = sys_config
-        
-        # Pico(MicroPython)環境ではセカンドコア(core1)でのスレッド起動を完全に排除し、
-        # メインループ内のシングルスレッドで非同期に協調動作させます。
-        if sys.platform == 'rp2':
-            # ソケットのバインドとノンブロッキング化(s.settimeout(0.01))のみ行います
-            # ※ serve_forever() 内部に書かれているソケット初期化をここで行うか、
-            # 特化メソッドを用意して呼び出します。
-            s = HTTPServer.socket = None
+        if sys.platform == "rp2":
+            server = HTTPServer(("", port), mDNSProxyAPIHandler)
+            server.db = db
+            server.sys_config = sys_config
             import usocket as socket
+
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(('', port))
+            s.bind(("", port))
             s.listen(5)
-            s.settimeout(0.01) # ノンブロッキング設定
+            s.settimeout(0.01)
             server.socket = s
             logger.info(f"[API Server] (Single-Core Non-blocking) Listening on port {port}...")
         else:
+            ProxyHTTPServer.allow_reuse_address = True
+            server = ProxyHTTPServer(("", port), mDNSProxyAPIHandler)
+            server.daemon_threads = True
+            server.db = db
+            server.sys_config = sys_config
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
             logger.info(f"[API Server] Listening on port {port}...")
@@ -317,3 +357,4 @@ def start_server(db, sys_config, port=80):
     except Exception as e:
         logger.error(f"[API Server] Failed to start: {e}")
         return None
+

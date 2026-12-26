@@ -70,21 +70,39 @@ def setup_logger():
         # Pico環境では標準出力(print)がブロッキングやエラーの原因になることがあるため、
         # 初期状態ではDummyLoggerの出力を無効にするか、安全に扱う
         class PicoDummyLogger:
-            def debug(self, msg, *args, **kwargs): pass
+            def debug(self, msg, *args, **kwargs):
+                pass
+
             def info(self, msg, *args, **kwargs):
-                try: print(f"INFO: {msg}")
-                except: pass
+                try:
+                    print(f"INFO: {msg}")
+                except Exception:
+                    pass
+
             def warning(self, msg, *args, **kwargs):
-                try: print(f"WARN: {msg}")
-                except: pass
+                try:
+                    print(f"WARN: {msg}")
+                except Exception:
+                    pass
+
             def error(self, msg, *args, **kwargs):
-                try: print(f"ERR: {msg}")
-                except: pass
+                try:
+                    print(f"ERR: {msg}")
+                except Exception:
+                    pass
+
             def critical(self, msg, *args, **kwargs):
-                try: print(f"CRIT: {msg}")
-                except: pass
-            def addHandler(self, handler): pass
-            def removeHandler(self, handler): pass
+                try:
+                    print(f"CRIT: {msg}")
+                except Exception:
+                    pass
+
+            def addHandler(self, handler):
+                pass
+
+            def removeHandler(self, handler):
+                pass
+
         return PicoDummyLogger()
         
     log_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'log')

@@ -1,27 +1,42 @@
-from uos import *
+from uos import *  # noqa: F401,F403
 import uos
+
+name = "posix"
+
 
 class DummyPath:
     def join(self, *args):
-        return "/".join(args).replace("//", "/")
-    def dirname(self, path):
-        parts = path.rstrip("/").split("/")
+        filtered = [a for a in args if a is not None and a != ""]
+        if not filtered:
+            return ""
+        return "/".join(filtered).replace("//", "/")
+
+    def dirname(self, p):
+        parts = p.rstrip("/").split("/")
         if len(parts) <= 1:
             return ""
         return "/".join(parts[:-1])
-    def exists(self, path):
+
+    def basename(self, p):
+        parts = p.rstrip("/").split("/")
+        return parts[-1] if parts else ""
+
+    def exists(self, p):
         try:
-            uos.stat(path)
+            uos.stat(p)
             return True
-        except:
+        except Exception:
             return False
-    def abspath(self, path):
-        return path
+
+    def abspath(self, p):
+        return p
+
 
 path = DummyPath()
 
-def makedirs(path, exist_ok=False):
-    parts = path.strip("/").split("/")
+
+def makedirs(target_path, exist_ok=False):
+    parts = target_path.strip("/").split("/")
     curr = ""
     for p in parts:
         if not p:
@@ -29,5 +44,6 @@ def makedirs(path, exist_ok=False):
         curr += "/" + p
         try:
             uos.mkdir(curr)
-        except:
-            pass
+        except Exception:
+            if not exist_ok and not path.exists(curr):
+                raise

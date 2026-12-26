@@ -1,1 +1,10 @@
 # /specs
+__pycache__/
+*.py[cod]
+.wifi_key
+log/*.log*
+db/*.lock
+db/*.sqlite3-shm
+db/*.sqlite3-wal
+setup/RasPiPicoW/extracted_mdns_proxy/
+

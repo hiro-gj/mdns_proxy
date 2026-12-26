@@ -1,24 +1,37 @@
-class _GeneratorContextManager:
-    def __init__(self, func, args, kwds):
-        self.gen = func(*args, **kwds)
+import sys
 
-    def __enter__(self):
-        try:
-            return next(self.gen)
-        except StopIteration:
-            raise RuntimeError("generator didn't yield")
+if getattr(sys, "implementation", None) and sys.implementation.name != "micropython":
+    import importlib.util
+    import os as _os
+    import sysconfig as _sysconfig
 
-    def __exit__(self, type, value, traceback):
-        if type is None:
+    _spec = importlib.util.spec_from_file_location(
+        __name__, _os.path.join(_sysconfig.get_paths()["stdlib"], "contextlib.py")
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules[__name__] = _mod
+    _spec.loader.exec_module(_mod)
+else:
+
+    class _GeneratorContextManager:
+        def __init__(self, func, args, kwds):
+            self.gen = func(*args, **kwds)
+
+        def __enter__(self):
             try:
-                next(self.gen)
+                return next(self.gen)
             except StopIteration:
-                return False
-            else:
+                raise RuntimeError("generator didn't yield")
+
+        def __exit__(self, exc_type, value, traceback):
+            if exc_type is None:
+                try:
+                    next(self.gen)
+                except StopIteration:
+                    return False
                 raise RuntimeError("generator didn't stop")
-        else:
             try:
-                self.gen.throw(type, value, traceback)
+                self.gen.throw(exc_type, value, traceback)
                 return False
             except StopIteration:
                 return True
@@ -27,7 +40,8 @@ class _GeneratorContextManager:
                     return False
                 raise
 
-def contextmanager(func):
-    def helper(*args, **kwds):
-        return _GeneratorContextManager(func, args, kwds)
-    return helper
+    def contextmanager(func):
+        def helper(*args, **kwds):
+            return _GeneratorContextManager(func, args, kwds)
+
+        return helper

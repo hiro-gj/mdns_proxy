@@ -15,28 +15,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Run unit tests
+        run: |
+          python3 -m unittest discover -s tests -p "test_*.py"
 
       - name: Remove excluded folders and files
         run: |
-          # フォルダの除外
           rm -rf specs
+          rm -rf tests
           rm -rf .github
           rm -rf .gear
-
-          # ファイルの除外
           rm -f .gitattributes
           rm -f .gitignore
+          rm -f .wifi_key
           rm -f README.md
 
       - name: Create Release Archive
         run: |
-          # .gitフォルダは保持したまま、アーカイブ対象から除外
-          zip -r mdns_proxy-${{ github.event.release.tag_name }}.zip . -x ".git/*"
+          zip -r "mdns_proxy-${{ github.event.release.tag_name }}.zip" . -x ".git/*"
 
       - name: Upload Release Asset
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload ${{ github.event.release.tag_name }} mdns_proxy-${{ github.event.release.tag_name }}.zip --clobber
-          
+          gh release upload "${{ github.event.release.tag_name }}" "mdns_proxy-${{ github.event.release.tag_name }}.zip" --clobber
+
