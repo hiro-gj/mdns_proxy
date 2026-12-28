@@ -1,8 +1,7 @@
 import os
 import time
 
-import config
-from config import get_base_dir, get_int_cfg, is_valid_lan_ipv4, normalize_hostname
+from config import get_base_dir, is_valid_lan_ipv4, normalize_hostname
 from logger_config import disable_console_logging, enable_console_logging
 
 
@@ -143,4 +142,3 @@ def _remove_static_host(db, sys_config=None):
             print(f"ID {host_id} を削除しました。")
         else:
             print("指定されたIDは見つかりません。")
-

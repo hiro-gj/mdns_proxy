@@ -31,8 +31,8 @@ def get_platform():
         return "windows" if os.name == "nt" else "linux"
 
 
-import config
-from config import get_base_dir, get_int_cfg
+import config  # noqa: E402
+from config import get_base_dir, get_int_cfg  # noqa: E402
 
 if get_platform() != "pico":
     base_root = get_base_dir()
@@ -56,8 +56,8 @@ except ImportError:
     api_server = None
     cli = None
 
-from logger_config import logger
-import mdns_server
+from logger_config import logger  # noqa: E402
+import mdns_server  # noqa: E402
 
 try:
     import argparse
@@ -70,6 +70,50 @@ def get_lock_file_path():
         return "mdns_proxy.lock"
     base_dir = get_base_dir()
     return os.path.join(base_dir, "db", "mdns_proxy.lock")
+
+
+def service_udp_pair(mdns_sock, llmnr_sock, llmnr_first, serve_one):
+    """mDNS / LLMNR ソケットを交互優先で1件ずつ処理し、次の優先フラグを返す"""
+    if llmnr_first and llmnr_sock is not None:
+        serve_one(llmnr_sock, 1024)
+    if mdns_sock is not None:
+        serve_one(mdns_sock, 4096)
+    if not llmnr_first and llmnr_sock is not None:
+        serve_one(llmnr_sock, 1024)
+    return not llmnr_first
+
+
+def _read_udp(sock, size):
+    import select
+
+    # rp2 の recvfrom は待機だけでも引数長の連続領域を要求する。
+    if not select.select([sock], [], [], 0)[0]:
+        return None
+    sock.settimeout(0)
+    try:
+        return sock.recvfrom(size)
+    except MemoryError:
+        # 通常の単一質問は小さい。縮小時は切り詰めた電文を処理しない。
+        data, addr = sock.recvfrom(513)
+        return (data, addr) if len(data) <= 512 else None
+
+
+def rejoin_targets(ip_changed, reconnected, mdns_ok, llmnr_ok):
+    """再接続・IP変更時は両方、片側異常時は異常側のみ再生成対象とする"""
+    renew_both = ip_changed or reconnected
+    return renew_both or not mdns_ok, renew_both or not llmnr_ok
+
+
+def _monotonic_ms():
+    if hasattr(time, "ticks_ms"):
+        return time.ticks_ms()
+    return int(time.monotonic() * 1000)
+
+
+def _elapsed_ms(start_ms):
+    if hasattr(time, "ticks_diff"):
+        return time.ticks_diff(time.ticks_ms(), start_ms)
+    return int(time.monotonic() * 1000) - start_ms
 
 
 def acquire_lock():
@@ -147,7 +191,6 @@ def main():
     sys_config = config.load_system_config()
     hosts_config = config.load_hosts_config()
 
-
     if get_platform() == "pico":
         import wifi_manager
 
@@ -193,7 +236,6 @@ def main():
             sys.exit(1)
         return
 
-
     logger.info("mDNS Proxy Starting in Daemon Mode...")
     if not acquire_lock():
         sys.exit(1)
@@ -206,23 +248,101 @@ def main():
             sys.exit(1)
 
         if get_platform() == "pico":
+            import gc
+            import pico_http
+            import sqlite3
             import wifi_manager
 
+            if hasattr(gc, "threshold"):
+                gc.threshold(max(24576, gc.mem_free() // 2))
             scheduler._clear_dynamic_cache(db)
             scheduler._sync_fixed_proxies(db, sys_config)
 
             mdns_sock = mdns_server._setup_socket(sys_config)
             llmnr_sock = mdns_server.setup_socket_llmnr(sys_config)
             bound_ips = mdns_server._get_my_lan_ips(sys_config)
-            last_schedule_time = 0.0
-            last_net_check = time.time()
+            if hasattr(sqlite3, "consume_stats"):
+                sqlite3.consume_stats()
+            pico_http.consume_stats()
+            if hasattr(server, "consume_stats"):
+                server.consume_stats()
+
+            last_schedule_ms = None
+            last_net_check_ms = _monotonic_ms()
+            llmnr_first = False
+            in_coop_tick = False
+            cycle_min_free = gc.mem_free()
+            cycle_udp_count = 0
+            cycle_udp_max_ms = 0
+            last_udp_poll = _monotonic_ms()
+            poll_gap_ms = 0
+
+            def _track_free_mem():
+                nonlocal cycle_min_free
+                free_now = gc.mem_free()
+                if free_now < cycle_min_free:
+                    cycle_min_free = free_now
+
+            def _serve_udp_once(target_sock, buf_size):
+                nonlocal cycle_udp_count, cycle_udp_max_ms
+                served = False
+                for _ in range(4):
+                    try:
+                        packet = _read_udp(target_sock, buf_size)
+                        if packet is None:
+                            break
+                        served = True
+                        t_udp = _monotonic_ms()
+                        pkt_data, pkt_addr = packet
+                        if target_sock is llmnr_sock:
+                            mdns_server.handle_query_llmnr(db, target_sock, pkt_data, pkt_addr, sys_config)
+                        else:
+                            mdns_server._handle_query(db, target_sock, pkt_data, pkt_addr, sys_config)
+                        udp_dt = _elapsed_ms(t_udp)
+                        cycle_udp_count += 1
+                        if udp_dt > cycle_udp_max_ms:
+                            cycle_udp_max_ms = udp_dt
+                    except OSError:
+                        break
+                    except Exception as udp_err:
+                        tag = "LLMNR" if target_sock is llmnr_sock else "mDNS"
+                        logger.error(f"{tag} Error in main loop: {udp_err}")
+                        break
+                return served
+
+            def _udp_tick():
+                # DB 更新や受信ハンドラーの途中では HTTP 処理に再入しない。
+                nonlocal last_udp_poll, poll_gap_ms, llmnr_first
+                poll_gap_ms = max(poll_gap_ms, _elapsed_ms(last_udp_poll))
+                last_udp_poll = _monotonic_ms()
+                llmnr_first = service_udp_pair(mdns_sock, llmnr_sock, llmnr_first, _serve_udp_once)
+
+            server.udp_tick = _udp_tick
+
+            def _pico_cooperative_tick():
+                nonlocal in_coop_tick
+                if in_coop_tick:
+                    return
+                in_coop_tick = True
+                try:
+                    for _ in range(4):
+                        if server:
+                            try:
+                                server.tick()
+                            except Exception:
+                                pass
+                        _udp_tick()
+                        if not server or getattr(server, "_pending", None) is None:
+                            break
+                    _track_free_mem()
+                finally:
+                    in_coop_tick = False
 
             logger.info("Starting main loop for Pico (mDNS, LLMNR, API & Scheduler)...")
             while True:
-                now_ts = time.time()
-                if now_ts - last_net_check >= 15.0:
-                    last_net_check = now_ts
-                    rebind_needed = False
+                if _elapsed_ms(last_net_check_ms) >= 15000:
+                    last_net_check_ms = _monotonic_ms()
+                    reconnected = False
                     if not wifi_manager.is_wifi_connected():
                         logger.warning("[Pico Main] Wi-Fi disconnected. Attempting auto-reconnect...")
                         reconnected = wifi_manager.connect(
@@ -233,17 +353,26 @@ def main():
                             retry_interval=5,
                             sys_config=sys_config,
                         )
-                        rebind_needed = reconnected
                     current_ips = mdns_server._get_my_lan_ips(sys_config)
-                    if rebind_needed or mdns_sock is None or (current_ips and current_ips != bound_ips):
-                        for old_s in (mdns_sock, llmnr_sock):
-                            if old_s is not None:
-                                try:
-                                    old_s.close()
-                                except Exception:
-                                    pass
+                    ip_changed = bool(current_ips and current_ips != bound_ips)
+                    rejoin_mdns, rejoin_llmnr = rejoin_targets(
+                        ip_changed, reconnected, mdns_sock is not None, llmnr_sock is not None
+                    )
+                    if rejoin_mdns:
+                        if mdns_sock is not None:
+                            try:
+                                mdns_sock.close()
+                            except Exception:
+                                pass
                         mdns_sock = mdns_server._setup_socket(sys_config)
+                    if rejoin_llmnr:
+                        if llmnr_sock is not None:
+                            try:
+                                llmnr_sock.close()
+                            except Exception:
+                                pass
                         llmnr_sock = mdns_server.setup_socket_llmnr(sys_config)
+                    if rejoin_mdns or rejoin_llmnr:
                         bound_ips = current_ips
 
                 if server:
@@ -252,52 +381,64 @@ def main():
                     except Exception as e:
                         logger.error(f"API Server Error in main loop: {e}")
 
-                if mdns_sock:
-                    try:
-                        mdns_sock.settimeout(0.05)
-                        data, addr = mdns_sock.recvfrom(4096)
-                        mdns_server._handle_query(db, mdns_sock, data, addr, sys_config)
-                    except OSError:
-                        pass
-                    except Exception as e:
-                        logger.error(f"mDNS Error in main loop: {e}")
+                _udp_tick()
+                _track_free_mem()
 
-                if llmnr_sock:
+                interval = get_int_cfg(
+                    sys_config, "system", "interval", env_key="MDNS_INTERVAL", fallback=30, min_val=5
+                )
+                elapsed_since_sched_ms = None if last_schedule_ms is None else _elapsed_ms(last_schedule_ms)
+                if elapsed_since_sched_ms is None or elapsed_since_sched_ms >= interval * 1000:
+                    ttl_elapsed = interval if elapsed_since_sched_ms is None else max(1, elapsed_since_sched_ms // 1000)
+                    # TTL は周期開始間の実経過時間（前周期の同期処理時間を含む）で減算する。
+                    last_schedule_ms = _monotonic_ms()
+                    cycle_start_ms = last_schedule_ms
                     try:
-                        llmnr_sock.settimeout(0.05)
-                        data, addr = llmnr_sock.recvfrom(1024)
-                        mdns_server.handle_query_llmnr(db, llmnr_sock, data, addr, sys_config)
-                    except OSError:
-                        pass
-                    except Exception as e:
-                        logger.error(f"LLMNR Error in main loop: {e}")
-
-                def _pico_cooperative_tick():
-                    if server:
-                        try:
-                            server.tick()
-                        except Exception:
-                            pass
-                    if mdns_sock:
-                        try:
-                            mdns_sock.settimeout(0.01)
-                            m_data, m_addr = mdns_sock.recvfrom(4096)
-                            mdns_server._handle_query(db, mdns_sock, m_data, m_addr, sys_config)
-                        except OSError:
-                            pass
-                        except Exception:
-                            pass
-
-                current_time = time.time()
-                interval = get_int_cfg(sys_config, "system", "interval", env_key="MDNS_INTERVAL", fallback=30, min_val=5)
-                if last_schedule_time == 0.0 or (current_time - last_schedule_time >= interval):
-                    try:
-                        scheduler.run_cycle(db, sys_config, tick_cb=_pico_cooperative_tick)
+                        scheduler.run_cycle(
+                            db, sys_config, tick_cb=_pico_cooperative_tick, ttl_elapsed=ttl_elapsed, udp_tick=_udp_tick
+                        )
                     except Exception as e:
                         logger.error(f"Scheduler error in main loop: {e}")
-                    last_schedule_time = time.time()
+                    _track_free_mem()
+                    cycle_ms = _elapsed_ms(cycle_start_ms)
+                    db_st = sqlite3.consume_stats() if hasattr(sqlite3, "consume_stats") else {}
+                    ht_st = pico_http.consume_stats()
+                    sv_st = server.consume_stats() if hasattr(server, "consume_stats") else {}
+                    enomem_summary = "%d/%d/%d/%d/%d" % (
+                        ht_st.get("enomem_socket", 0),
+                        ht_st.get("enomem_connect", 0),
+                        ht_st.get("enomem_send", 0) + ht_st.get("enomem_recv", 0),
+                        sv_st.get("enomem_accept", 0),
+                        db_st.get("db_oom", 0),
+                    )
+                    logger.info(
+                        "[Pico Metrics] cycle_ms=%d db_loads=%d db_saves=%d save_failures=%d save_max_ms=%d "
+                        "min_free=%d tcp_out=%d tcp_fail=%d tcp_in=%d udp_cnt=%d udp_max_ms=%d poll_gap_ms=%d enomem=%s"
+                        % (
+                            cycle_ms,
+                            db_st.get("loads", 0),
+                            db_st.get("saves", 0),
+                            db_st.get("save_failures", 0),
+                            db_st.get("max_save_ms", 0),
+                            cycle_min_free,
+                            ht_st.get("tcp_out", 0),
+                            ht_st.get("tcp_fail", 0),
+                            sv_st.get("tcp_in", 0),
+                            cycle_udp_count,
+                            cycle_udp_max_ms,
+                            poll_gap_ms,
+                            enomem_summary,
+                        )
+                    )
+                    cycle_min_free = gc.mem_free()
+                    cycle_udp_count = 0
+                    cycle_udp_max_ms = 0
+                    poll_gap_ms = 0
 
-                time.sleep(0.01)
+                if hasattr(time, "sleep_ms"):
+                    time.sleep_ms(2)
+                else:
+                    time.sleep(0.002)
         else:
             mdns_thread = mdns_server.start_listener(db, sys_config)
             if mdns_thread is None or (hasattr(mdns_thread, "is_alive") and not mdns_thread.is_alive()):

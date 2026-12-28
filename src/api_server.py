@@ -129,13 +129,15 @@ def upsert_sender_proxy(cursor, sender_node_id, client_ip, sender_port, token):
     final_node_id = clean_id if clean_id else _clean_node_id(existing_node_id)
     if proxy_id:
         cursor.execute(
-            "UPDATE other_proxies SET node_id=?, ip_address=?, port=?, token=?, last_seen=CURRENT_TIMESTAMP, is_active=1 WHERE proxy_id=?",
+            "UPDATE other_proxies SET node_id=?, ip_address=?, port=?, token=?, "
+            "last_seen=CURRENT_TIMESTAMP, is_active=1 WHERE proxy_id=?",
             (final_node_id, client_ip, sender_port, token, proxy_id),
         )
         return proxy_id
 
     cursor.execute(
-        "INSERT INTO other_proxies (node_id, ip_address, port, token, discovery_method, is_active) VALUES (?, ?, ?, ?, 'token', 1)",
+        "INSERT INTO other_proxies (node_id, ip_address, port, token, discovery_method, is_active) "
+        "VALUES (?, ?, ?, ?, 'token', 1)",
         (final_node_id, client_ip, sender_port, token),
     )
     return cursor.lastrowid
@@ -154,7 +156,7 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _check_auth(self):
-        auth_header = self.headers.get("Authorization")
+        auth_header = self.headers.get("authorization")
         ok, token_node_id = verify_auth_header(auth_header, self.server.sys_config)
         if not ok:
             logger.warning(f"[API Security] Unauthorized access rejected from {self.client_address[0]} on {self.path}")
@@ -192,20 +194,22 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
             logger.error(f"[API Server] GET /api/merged-records error from {self.client_address[0]}: {e}")
             self.send_error(500, "Internal Server Error")
 
+    def prepare_post(self):
+        # Pico は本文のバッファを確保する前に呼び出す。
+        if self.path not in ("/api/other-records", "/api/static-hosts"):
+            self.send_error(404, "Not Found")
+            return False, None, None
+        return self._check_auth()
 
     def do_POST(self):
         import scheduler
 
-        if self.path not in ("/api/other-records", "/api/static-hosts"):
-            self.send_error(404, "Not Found")
-            return
-
-        ok, token, token_node_id = self._check_auth()
+        ok, token, token_node_id = getattr(self, "_post_auth", None) or self.prepare_post()
         if not ok:
             return
 
         try:
-            content_length = int(self.headers.get("Content-Length", 0))
+            content_length = int(self.headers.get("content-length", 0))
         except (TypeError, ValueError):
             content_length = -1
 
@@ -216,12 +220,11 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
             self.send_error(413 if content_length > MAX_BODY_BYTES else 400, "Invalid Payload Size")
             return
 
-        post_data = self.rfile.read(content_length)
         my_node_id = scheduler._get_node_id(self.server.sys_config)
-        header_node_id = _clean_node_id(self.headers.get("X-Sender-Node-ID"))
+        header_node_id = _clean_node_id(self.headers.get("x-sender-node-id"))
         sender_node_id = header_node_id or token_node_id
 
-        sender_port_str = self.headers.get("X-Sender-Port")
+        sender_port_str = self.headers.get("x-sender-port")
         try:
             sender_port = int(sender_port_str) if sender_port_str else 53080
             if sender_port < 1 or sender_port > 65535:
@@ -234,9 +237,21 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            data = json.loads(post_data.decode("utf-8"))
+            if sys.platform == "rp2":
+                # HTTP 互換層が受信済みの本文だけを保持する。再コピーせず解析する。
+                data = json.load(self.rfile)
+                self.rfile.close()
+                self.rfile = None
+            else:
+                body = self.rfile.read(content_length)
+                if len(body) != content_length:
+                    raise ValueError("Incomplete request")
+                data = json.loads(body.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("JSON root must be an object")
+        except MemoryError:
+            self.send_error(503, "Insufficient memory")
+            return
         except Exception as e:
             logger.warning(f"[API Security] Malformed JSON from {self.client_address[0]} on {self.path}: {e}")
             self.send_error(400, "Bad Request")
@@ -247,11 +262,10 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
         else:
             self._handle_post_static_hosts(data, sender_node_id, sender_port, token)
 
-
     def _handle_post_other_records(self, data, sender_node_id, sender_port, token):
         import scheduler
 
-        raw_records = data.get("records", [])
+        raw_records = data.pop("records", None)
         if not isinstance(raw_records, list) or len(raw_records) > MAX_RECORDS_PER_REQUEST:
             logger.warning(f"[API Security] Invalid records list from {self.client_address[0]}")
             self.send_error(400, "Bad Request")
@@ -263,13 +277,16 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
         my_lan_ips = set(mdns_server._get_my_lan_ips(self.server.sys_config))
         my_host = mdns_server.get_my_canonical_hostname(self.server.sys_config)
         validated_records = []
-        for rec in raw_records:
+        udp_tick = getattr(self.server, "udp_tick", None) if sys.platform == "rp2" else None
+        for index, rec in enumerate(raw_records):
+            if udp_tick is not None and index % 4 == 0:
+                udp_tick()
             if not isinstance(rec, dict):
                 continue
             norm_host = normalize_hostname(rec.get("hostname"), self.server.sys_config)
             ip_val = rec.get("ip_address")
             if not norm_host or not is_valid_lan_ipv4(ip_val):
-                logger.warning(f"[API Security] Rejected invalid record from {self.client_address[0]}: {rec!r}")
+                logger.warning("[API Security] Rejected invalid record")
                 continue
             clean_ip = ip_val.strip()
             if norm_host == my_host or clean_ip in my_lan_ips:
@@ -280,22 +297,28 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
             ttl_val = scheduler.normalize_synced_ttl(rec, default_ttl=default_ttl)
             validated_records.append((norm_host, clean_ip, rtype, ttl_val))
 
+        del raw_records
         try:
+            if udp_tick is not None:
+                udp_tick()
             with self.server.db.connection() as conn:
                 cursor = conn.cursor()
                 proxy_id = upsert_sender_proxy(cursor, sender_node_id, self.client_address[0], sender_port, token)
                 cursor.execute("DELETE FROM other_records WHERE source_proxy_id = ?", (proxy_id,))
-                for nh, cip, rt, tv in validated_records:
-                    cursor.execute(
-                        "INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl) VALUES (?, ?, ?, ?, ?)",
-                        (proxy_id, nh, cip, rt, tv),
-                    )
+                cursor.executemany(
+                    "INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    ((proxy_id, nh, cip, rt, tv) for nh, cip, rt, tv in validated_records),
+                )
                 conn.commit()
-            scheduler._merge_records(self.server.db, self.server.sys_config)
+            del validated_records
+            if udp_tick is not None:
+                udp_tick()
+            scheduler._merge_records(self.server.db, self.server.sys_config, udp_tick=udp_tick)
             self._send_json(201, {"status": "success"})
         except Exception as e:
             logger.error(f"[API Server] DB error in /api/other-records from {self.client_address[0]}: {e}")
-            self.send_error(400, "Bad Request")
+            self.send_error(503, "Database unavailable")
 
     def _handle_post_static_hosts(self, data, sender_node_id, sender_port, token):
         raw_hosts = data.get("hosts", [])
@@ -326,7 +349,7 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
             self._send_json(201, {"status": "success"})
         except Exception as e:
             logger.error(f"[API Server] DB error in /api/static-hosts from {self.client_address[0]}: {e}")
-            self.send_error(400, "Bad Request")
+            self.send_error(503, "Database unavailable")
 
 
 def start_server(db, sys_config, port=53080):
@@ -340,8 +363,8 @@ def start_server(db, sys_config, port=53080):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("", port))
-            s.listen(5)
-            s.settimeout(0.01)
+            s.listen(2)
+            s.settimeout(0)
             server.socket = s
             logger.info(f"[API Server] (Single-Core Non-blocking) Listening on port {port}...")
         else:
@@ -357,4 +380,3 @@ def start_server(db, sys_config, port=53080):
     except Exception as e:
         logger.error(f"[API Server] Failed to start: {e}")
         return None
-

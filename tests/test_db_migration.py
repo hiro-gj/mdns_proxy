@@ -9,9 +9,9 @@ SRC_DIR = os.path.join(REPO_ROOT, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-import config
-import database
-import scheduler
+import config  # noqa: E402
+import database  # noqa: E402
+import scheduler  # noqa: E402
 
 
 class TestDatabaseMigration(unittest.TestCase):
@@ -39,7 +39,9 @@ class TestDatabaseMigration(unittest.TestCase):
                 """
             )
             conn.execute(
-                "INSERT INTO other_proxies (node_id, ip_address, port, token, discovery_method) VALUES ('', '192.168.10.10', 53080, 'tok1', 'fixed')"
+                "INSERT INTO other_proxies "
+                "(node_id, ip_address, port, token, discovery_method) "
+                "VALUES ('', '192.168.10.10', 53080, 'tok1', 'fixed')"
             )
             conn.commit()
             conn.close()
@@ -52,7 +54,9 @@ class TestDatabaseMigration(unittest.TestCase):
                 cur.execute("SELECT node_id FROM other_proxies WHERE ip_address='192.168.10.10'")
                 self.assertIsNone(cur.fetchone()[0])
                 cur.execute(
-                    "INSERT INTO other_proxies (node_id, ip_address, port, token, discovery_method) VALUES ('nodeb222', '192.168.10.10', 53081, 'tok2', 'token')"
+                    "INSERT INTO other_proxies "
+                    "(node_id, ip_address, port, token, discovery_method) "
+                    "VALUES ('nodeb222', '192.168.10.10', 53081, 'tok2', 'token')"
                 )
 
             with mock.patch.dict(os.environ, {"MDNS_PROXY_BASE_DIR": tmp}, clear=False):
@@ -90,8 +94,16 @@ class TestDatabaseMigration(unittest.TestCase):
                 )
                 """
             )
-            conn.execute("INSERT INTO other_proxies (ip_address, port, token, discovery_method) VALUES ('192.168.1.12', 53080, 'old1', 'fixed')")
-            conn.execute("INSERT INTO other_proxies (ip_address, port, token, discovery_method) VALUES ('192.168.1.12', 53080, 'new2', 'token')")
+            conn.execute(
+                "INSERT INTO other_proxies "
+                "(ip_address, port, token, discovery_method) "
+                "VALUES ('192.168.1.12', 53080, 'old1', 'fixed')"
+            )
+            conn.execute(
+                "INSERT INTO other_proxies "
+                "(ip_address, port, token, discovery_method) "
+                "VALUES ('192.168.1.12', 53080, 'new2', 'token')"
+            )
             conn.commit()
             conn.close()
 

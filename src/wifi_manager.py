@@ -71,6 +71,7 @@ def _aes128_cbc_crypt(key, iv, data, encrypt=True):
     except ImportError:
         pass
 
+    # fmt: off
     sbox = [
         0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
         0xCA, 0x82, 0xc9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
@@ -89,6 +90,7 @@ def _aes128_cbc_crypt(key, iv, data, encrypt=True):
         0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
         0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
     ]
+    # fmt: on
     inv_sbox = [0] * 256
     for idx_s, val_s in enumerate(sbox):
         inv_sbox[val_s] = idx_s
@@ -202,7 +204,7 @@ def connect_wifi_wpa3_compatible(ssid, decoded_password, hostname=None, country=
     if hostname and hasattr(network, "hostname"):
         try:
             network.hostname(hostname)
-            logger.info(f"[Wi-Fi] Set network hostname to: {hostname}")
+            logger.info("[Wi-Fi] Network hostname configured")
         except Exception as e:
             logger.warning(f"[Wi-Fi] Could not set hostname: {e}")
 
@@ -214,13 +216,12 @@ def connect_wifi_wpa3_compatible(ssid, decoded_password, hostname=None, country=
         pass
     wlan.active(True)
     try:
-        wlan.config(pm=0xA11140)
+        if hasattr(network.WLAN, "PM_NONE"):
+            wlan.config(pm=network.WLAN.PM_NONE)
+        else:
+            wlan.config(pm=0xA11140)
     except Exception:
-        try:
-            if hasattr(network.WLAN, "PM_NONE"):
-                wlan.config(pm=network.WLAN.PM_NONE)
-        except Exception:
-            pass
+        pass
     time.sleep(1)
 
     try:
@@ -245,7 +246,7 @@ def connect_wifi_wpa3_compatible(ssid, decoded_password, hostname=None, country=
         except Exception:
             pass
         try:
-            logger.info(f"[Wi-Fi] Connecting to '{ssid}' using {mode_name}...")
+            logger.info(f"[Wi-Fi] Connecting using {mode_name}...")
             wlan.connect(ssid, decoded_password, **kwargs)
         except TypeError:
             wlan.connect(ssid, decoded_password)
@@ -266,9 +267,14 @@ def connect_wifi_wpa3_compatible(ssid, decoded_password, hostname=None, country=
             waited += 0.5
 
         if wlan.isconnected():
+            try:
+                if hasattr(network.WLAN, "PM_NONE"):
+                    wlan.config(pm=network.WLAN.PM_NONE)
+            except Exception:
+                pass
             if led:
                 led.value(1)
-            logger.info(f"[Wi-Fi] Connected via {mode_name}: {wlan.ifconfig()}")
+            logger.info(f"[Wi-Fi] Connected via {mode_name}")
             return True
 
     if led:
@@ -276,7 +282,9 @@ def connect_wifi_wpa3_compatible(ssid, decoded_password, hostname=None, country=
     return False
 
 
-def connect(ssid, password, hostname=None, retries=3, retry_interval=10, country=None, sys_config=None, key_file=".wifi_key"):
+def connect(
+    ssid, password, hostname=None, retries=3, retry_interval=10, country=None, sys_config=None, key_file=".wifi_key"
+):
     """暗号化パスワードを復号し、WPA3互換モードでリトライ付きWi-Fi接続を行う"""
     if not ssid or not password:
         logger.error("[Wi-Fi] SSID or encrypted password is empty.")

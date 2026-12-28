@@ -123,7 +123,9 @@ def get_my_canonical_hostname(sys_config=None):
     norm = normalize_hostname(raw, sys_config)
     if norm:
         return norm
-    fb = get_cfg_non_empty(sys_config, "system", "default_hostname", env_key="MDNS_DEFAULT_HOSTNAME", fallback="mdns-proxy")
+    fb = get_cfg_non_empty(
+        sys_config, "system", "default_hostname", env_key="MDNS_DEFAULT_HOSTNAME", fallback="mdns-proxy"
+    )
     return normalize_hostname(fb, sys_config) or "mdns-proxy"
 
 
@@ -157,9 +159,13 @@ def start_listener(db, sys_config=None):
 
 def _setup_socket(sys_config=None):
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    except AttributeError:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        except AttributeError:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as exc:
+        logger.error(f"[mDNS Server] Socket unavailable: {exc}")
+        return None
     for opt_name in ("SO_REUSEADDR", "SO_REUSEPORT"):
         try:
             opt_val = getattr(socket, opt_name, None)
@@ -177,19 +183,19 @@ def _setup_socket(sys_config=None):
                 sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_REUSEPORT", 15), 1)
             except Exception:
                 pass
-            try:
-                sock.bind((MDNS_ADDR, MDNS_PORT))
-            except OSError:
-                try:
-                    sock.bind(("", MDNS_PORT))
-                except OSError:
-                    if primary_ip:
-                        sock.bind((primary_ip, MDNS_PORT))
-                    else:
-                        raise
+            # 空文字では sendto が EINVAL、グループ限定ではユニキャストが届かない。
+            sock.bind(("0.0.0.0", MDNS_PORT))
         else:
             sock.bind(("", MDNS_PORT))
     except OSError as e:
+        if sys.platform == "rp2":
+            # Pico W では一時ポートへのフォールバックを正常扱いせず None を返し、次周期の再生成対象にする
+            logger.error(f"[mDNS Server] Port 5353 bind failed on rp2 ({e})")
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return None
         logger.warning(f"[mDNS Server] Port 5353 already in use ({e}). Trying temporary port...")
         try:
             sock.bind(("", 0))
@@ -261,24 +267,11 @@ def _listen(db, sys_config=None):
 def setup_socket_llmnr(sys_config=None):
     lan_ips = _get_my_lan_ips(sys_config)
     primary_ip = lan_ips[0] if lan_ips else ""
+    sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            if sys.platform == "rp2":
-                sock.bind((LLMNR_ADDR, LLMNR_PORT))
-            else:
-                sock.bind(("", LLMNR_PORT))
-        except Exception:
-            try:
-                sock.bind(("", LLMNR_PORT))
-            except Exception as e2:
-                logger.error(f"[LLMNR Server] Could not bind to port 5355: {e2}")
-                try:
-                    sock.close()
-                except Exception:
-                    pass
-                return None
+        sock.bind(("0.0.0.0" if sys.platform == "rp2" else "", LLMNR_PORT))
 
         ipproto_ip = getattr(socket, "IPPROTO_IP", 0)
         ip_add_membership = getattr(socket, "IP_ADD_MEMBERSHIP", 1024)
@@ -287,6 +280,11 @@ def setup_socket_llmnr(sys_config=None):
         logger.info(f"[LLMNR Server] Listening on UDP 5355 joined {LLMNR_ADDR} ({m_if_ip})...")
         return sock
     except Exception as e:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
         logger.error(f"[LLMNR Server] Init fail: {e}")
         return None
 
@@ -297,42 +295,83 @@ def _lookup_record(db, norm_host, domain):
     fqdn = f"{norm_host}.{domain}"
     with db.connection() as conn:
         cursor = conn.cursor()
+        # MicroPython互換sqlite3でOR/AND混在を避けるため、record_type='A'の絞り込みはPython側で行う
         cursor.execute(
-            "SELECT ip_address, ttl, source_type FROM merged_records WHERE hostname = ? OR hostname = ?",
+            "SELECT ip_address, ttl, source_type, record_type FROM merged_records WHERE hostname = ? OR hostname = ?",
             (norm_host, fqdn),
         )
-        row = cursor.fetchone()
-        if row and _is_valid_lan_ipv4(row[0]):
-            method = None
-            if row[2] == "self":
-                cursor.execute(
-                    "SELECT resolution_method FROM self_records WHERE hostname = ? OR hostname = ?",
-                    (norm_host, fqdn),
-                )
-                mrow = cursor.fetchone()
-                if mrow:
-                    method = mrow[0]
-            return row[0], row[1], row[2], method
+        rows = cursor.fetchall()
+        for row in rows:
+            if row[3] == "A" and type(row[1]) is int and 0 < row[1] <= 0xFFFFFFFF and _is_valid_lan_ipv4(row[0]):
+                method = None
+                if row[2] == "self":
+                    cursor.execute(
+                        "SELECT resolution_method FROM self_records WHERE hostname = ? OR hostname = ?",
+                        (norm_host, fqdn),
+                    )
+                    mrow = cursor.fetchone()
+                    if mrow:
+                        method = mrow[0]
+                return row[0], row[1], row[2], method
     return None
+
+
+def parse_llmnr_query(data, sys_config=None):
+    """RFC 4795 の標準単一質問 LLMNR クエリを厳密に解析する（圧縮参照・不正ラベル・途中切れを拒否）"""
+    if not 19 <= len(data) <= 271:
+        return None
+    tx_id, flags, qd, an, ns, ar = struct.unpack("!6H", data[:12])
+    # QR、OPCODE、C（競合通知）および非標準カウントを拒否
+    if (flags & 0xFC00) or (qd, an, ns, ar) != (1, 0, 0, 0):
+        return None
+
+    pos = 12
+    labels = []
+    while pos < len(data) - 4:
+        size = data[pos]
+        pos += 1
+        if size == 0:
+            break
+        if size > 63 or pos + size > len(data) - 5:
+            return None
+        raw = data[pos : pos + size]
+        if any(not (48 <= c <= 57 or 65 <= c <= 90 or 97 <= c <= 122 or c == 45) for c in raw):
+            return None
+        labels.append(raw.decode("utf-8"))
+        pos += size
+
+    if not labels or pos + 4 != len(data) or data[pos - 1] != 0:
+        return None
+
+    qtype, qclass = struct.unpack("!HH", data[pos:])
+    if qclass != 1 or qtype not in (1, 28, 255):
+        return None
+
+    name = ".".join(labels).lower()
+    base = normalize_hostname(name, sys_config)
+    if not base or "." in base:
+        return None
+    domain = get_mdns_domain(sys_config)
+    if name not in (base, f"{base}.{domain}"):
+        return None
+    return tx_id, name, base, qtype, data[12:pos]
 
 
 def handle_query_llmnr(db, sock, data, addr, sys_config=None):
     try:
-        if len(data) < 12:
+        parsed = parse_llmnr_query(data, sys_config)
+        if parsed is None:
             return
-        tx_id, flags, _qd, _an, _ns, _ar = struct.unpack("!HHHHHH", data[:12])
-        if flags & 0x8000:
+        tx_id, queried_hostname, norm_host, qtype, wire_name = parsed
+
+        # IPv4専用プロキシとして A(1) / ANY(255) のみ応答候補とし、AAAA(28) 等への誤った A レコード応答を防止
+        if qtype not in (1, 255):
             return
 
-        queried_hostname = _extract_hostname(data)
-        if not queried_hostname or is_service_discovery_query(queried_hostname):
+        if is_service_discovery_query(queried_hostname):
             return
 
         domain = get_mdns_domain(sys_config)
-        norm_host = normalize_hostname(queried_hostname, sys_config)
-        if not norm_host:
-            return
-
         my_host = get_my_canonical_hostname(sys_config)
         my_lan_ips = _get_my_lan_ips(sys_config)
         default_ttl = get_int_cfg(sys_config, "system", "ttl", env_key="MDNS_TTL", fallback=120, min_val=10)
@@ -349,33 +388,22 @@ def handle_query_llmnr(db, sock, data, addr, sys_config=None):
 
         if ip and _is_valid_lan_ipv4(ip):
             ip_bytes = bytes([int(p) for p in ip.split(".")])
-            header = struct.pack("!HHHHHH", tx_id, 0x8000, 1, 1, 0, 0)
-
-            offset = 12
-            while offset < len(data):
-                length = data[offset]
-                if length == 0:
-                    offset += 1
-                    break
-                if (length & 0xC0) == 0xC0:
-                    offset += 2
-                    break
-                offset += 1 + length
-            q_end = offset + 4
-            if q_end > len(data):
+            if ip != ".".join(str(b) for b in ip_bytes):
                 return
-            question = data[12:q_end]
+            header = struct.pack("!HHHHHH", tx_id, 0x8000, 1, 1, 0, 0)
+            question = wire_name + struct.pack("!HH", qtype, 1)
 
             ans_name_parts = queried_hostname.strip(".").split(".")
             if len(ans_name_parts) == 1 or ans_name_parts[-1].lower() != domain:
                 ans_name_parts.append(domain)
 
             ans_name_bytes = b"".join(bytes([len(p)]) + p.encode("utf-8") for p in ans_name_parts) + b"\x00"
-            safe_ttl = ttl if isinstance(ttl, int) and ttl > 0 else 30
+            safe_ttl = ttl if type(ttl) is int and 0 < ttl <= 0xFFFFFFFF else 30
             answer = ans_name_bytes + struct.pack("!HHLH4s", 1, 1, safe_ttl, 4, ip_bytes)
 
             sock.sendto(header + question + answer, addr)
-            logger.info(f"[LLMNR Server] Replied {queried_hostname} -> {ip} to {addr}")
+            if sys.platform != "rp2":
+                logger.debug("[LLMNR Server] Sent A response")
     except Exception as e:
         logger.error(f"[LLMNR Server] Error: {e}")
 
@@ -410,34 +438,35 @@ def listen_llmnr(db, sys_config=None):
             logger.error(f"[LLMNR Server] Runtime Error: {e}")
 
 
-def _get_query_type(query_data):
+def _parse_mdns_question(data):
+    # 最初の質問名には前方に参照可能な名前がない。部分名・圧縮参照は採用しない。
+    if len(data) < 19 or data[2] & 0xF8 or not (data[4] or data[5]):
+        return None
     offset = 12
-    while offset < len(query_data):
-        length = query_data[offset]
+    labels = []
+    while offset < len(data) - 4 and offset < 12 + 255:
+        length = data[offset]
+        offset += 1
         if length == 0:
-            offset += 1
-            break
-        if (length & 0xC0) == 0xC0:
-            offset += 2
-            break
-        offset += 1 + length
-    if offset + 1 < len(query_data):
-        return (query_data[offset] << 8) | query_data[offset + 1]
-    return 1
+            qtype, qclass = struct.unpack("!HH", data[offset : offset + 4])
+            if not labels or qtype not in (1, 255) or qclass not in (1, 0x8001):
+                return None
+            return ".".join(labels), qtype
+        if length > 63 or offset + length > len(data) - 5 or data[offset] == 95:
+            return None
+        label = data[offset : offset + length]
+        if any(not (48 <= c <= 57 or 65 <= c <= 90 or 97 <= c <= 122 or c == 45) for c in label):
+            return None
+        labels.append(label.decode("utf-8"))
+        offset += length
+    return None
 
 
 def _handle_query(db, sock, data, addr, sys_config=None):
-    if len(data) < 12 or (data[2] & 0x80):
+    parsed = _parse_mdns_question(data)
+    if parsed is None:
         return
-
-    queried_hostname = _extract_hostname(data)
-    if not queried_hostname or is_service_discovery_query(queried_hostname):
-        return
-
-    # IPv4 Aレコードプロキシとして QTYPE=A(1) または ANY(255) のみに応答し、偽AAAA(::ffff:)によるAvahi衝突リネームを防止
-    qtype = _get_query_type(data)
-    if qtype not in (1, 255):
-        return
+    queried_hostname, qtype = parsed
 
     domain = get_mdns_domain(sys_config)
     norm_host = normalize_hostname(queried_hostname, sys_config)
@@ -476,15 +505,12 @@ def _handle_query(db, sock, data, addr, sys_config=None):
     if not ip or not _is_valid_lan_ipv4(ip):
         return
 
-    # 同一セグメント上で既に自らmDNS応答している他実機(pure_mdns)に対し、外部からのクエリへ重複応答してAvahi衝突を起こすのを防止
+    # 同一セグメントの実機と重複応答しない。
     if not is_query_for_me and source_type == "self" and method == "pure_mdns" and not is_from_self_ip:
         return
 
-    logger.info(f"[mDNS Server] Received query for: {queried_hostname} from {addr}")
-
     include_question = addr[1] != MDNS_PORT
-    # プロキシ応答は cache-flush ビットを立てない共有レコード(is_unique=False -> 0x0001)として構築し、実機Avahiとの衝突を防ぐ
-    response = _build_response(data, queried_hostname, ip, ttl, False, include_question)
+    response = _build_response(data[:2], queried_hostname, ip, ttl, qtype, include_question)
     if not response:
         return
 
@@ -495,108 +521,24 @@ def _handle_query(db, sock, data, addr, sys_config=None):
                 sock.sendto(response, (MDNS_ADDR, MDNS_PORT))
             except Exception as me:
                 logger.warning(f"[mDNS Server] Failed to send multicast: {me}")
-        logger.info(f"[mDNS Server] Replied to {addr} for {queried_hostname} -> {ip}")
+        if sys.platform != "rp2":
+            logger.debug("[mDNS Server] Sent A response")
     except Exception as e:
         logger.error(f"[mDNS Server] Failed to send response: {e}")
 
 
-def _extract_hostname(data):
+def _build_response(tx_id, hostname, ip, ttl, qtype, include_question):
     try:
-        if len(data) < 12:
+        if qtype not in (1, 255) or not _is_valid_lan_ipv4(ip):
             return None
-        qdcount = (data[4] << 8) | data[5]
-        if qdcount == 0:
+        if type(ttl) is not int or not 0 < ttl <= 0xFFFFFFFF:
             return None
-
-        def _parse_name(offset, visited=None):
-            if visited is None:
-                visited = set()
-            parts = []
-            while offset < len(data):
-                if offset in visited or len(visited) > 64:
-                    return parts, offset
-                visited.add(offset)
-                length = data[offset]
-                if length == 0:
-                    return parts, offset + 1
-                if (length & 0xC0) == 0xC0:
-                    if offset + 1 >= len(data):
-                        return parts, offset
-                    pointer_offset = ((length & 0x3F) << 8) | data[offset + 1]
-                    ref_parts, _ = _parse_name(pointer_offset, visited)
-                    parts.extend(ref_parts)
-                    return parts, offset + 2
-                offset += 1
-                if offset + length > len(data):
-                    return parts, offset
-                parts.append(data[offset : offset + length].decode("utf-8", "ignore"))
-                offset += length
-            return parts, offset
-
-        parts, _ = _parse_name(12)
-        if parts:
-            return ".".join(parts)
-    except Exception:
-        pass
-    return None
-
-
-def _build_response(query_data, hostname, ip, ttl, is_unique=False, include_question=False):
-    try:
-        if not _is_valid_lan_ipv4(ip):
-            return None
-        if ttl is None or not isinstance(ttl, int) or ttl <= 0:
-            ttl = 120
-
-        tx_id = query_data[0:2]
-        flags = (0x8400).to_bytes(2, "big")
-
-        offset = 12
-        while offset < len(query_data):
-            length = query_data[offset]
-            if length == 0:
-                offset += 1
-                break
-            if (length & 0xC0) == 0xC0:
-                offset += 2
-                break
-            offset += 1 + length
-
-        qtype = 1
-        if offset + 1 < len(query_data):
-            qtype = (query_data[offset] << 8) | query_data[offset + 1]
-
-        qdcount = 1 if include_question else 0
-        counts = (
-            qdcount.to_bytes(2, "big")
-            + (1).to_bytes(2, "big")
-            + (0).to_bytes(2, "big")
-            + (0).to_bytes(2, "big")
-        )
-        header = tx_id + flags + counts
-
-        name_parts = hostname.strip(".").split(".")
-        qname = b"".join(bytes([len(p)]) + p.encode("utf-8") for p in name_parts if p) + b"\x00"
-        question_section = (
-            qname + (qtype).to_bytes(2, "big") + (1).to_bytes(2, "big") if include_question else b""
-        )
-
-        ans_name = bytes([0xC0, 0x0C]) if include_question else qname
-        qclass = 0x8001 if is_unique else 0x0001
-        rdata_ipv4 = bytes([int(p) for p in ip.split(".")])
-
-        if qtype == 28:
-            type_class = (28).to_bytes(2, "big") + (qclass).to_bytes(2, "big")
-            rdlength = (16).to_bytes(2, "big")
-            rdata = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" + rdata_ipv4
-        else:
-            type_class = (1).to_bytes(2, "big") + (qclass).to_bytes(2, "big")
-            rdlength = (4).to_bytes(2, "big")
-            rdata = rdata_ipv4
-
-        ttl_bytes = ttl.to_bytes(4, "big")
-        answer_section = ans_name + type_class + ttl_bytes + rdlength + rdata
-        return header + question_section + answer_section
+        header = tx_id + struct.pack("!5H", 0x8400, int(include_question), 1, 0, 0)
+        qname = b"".join(bytes([len(p)]) + p.encode("utf-8") for p in hostname.split(".")) + b"\x00"
+        question = qname + struct.pack("!HH", qtype, 1) if include_question else b""
+        owner = b"\xc0\x0c" if include_question else qname
+        # 共有 A のみ。キャッシュフラッシュや疑似 AAAA を生成しない。
+        return header + question + owner + struct.pack("!HHLH4s", 1, 1, ttl, 4, _inet_aton_bytes(ip))
     except Exception as e:
-        logger.error(f"[mDNS Server] Failed to build response for hostname={hostname}, ip={ip}: {e}")
+        logger.error(f"[mDNS Server] Failed to build response: {e}")
         return None
