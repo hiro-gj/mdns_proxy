@@ -103,6 +103,9 @@ else:
                     return False
                 if self.command == "POST" and hasattr(self, "prepare_post"):
                     self._post_auth = self.prepare_post()
+                    utick = getattr(self.server, "udp_tick", None)
+                    if utick is not None:
+                        utick()
                     if not self._post_auth[0]:
                         return False
                 self.rfile = io.BytesIO()
@@ -132,6 +135,9 @@ else:
                     else:
                         self.send_error(405, "Method Not Allowed")
                 if self.wfile.tell():
+                    utick = getattr(self.server, "udp_tick", None)
+                    if utick is not None:
+                        utick()
                     if hasattr(self.connection, "settimeout"):
                         self.connection.settimeout(0.25)
                     self.connection.sendall(self.wfile.getvalue())

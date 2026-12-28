@@ -134,11 +134,11 @@ def run_cycle(db, sys_config, tick_cb=None, ttl_elapsed=None, udp_tick=None):
     _yield_tick()
     _cleanup_records(db, cleanup_elapsed)
     _yield_tick()
-    dns_resolver.resolve_all(db, sys_config, tick_cb=tick_cb)
+    dns_resolver.resolve_all(db, sys_config, tick_cb=tick_cb, udp_tick=udp_tick)
     _yield_tick()
     _pull_from_others(db, sys_config, tick_cb=tick_cb, udp_tick=udp_tick)
     _yield_tick()
-    _sync_to_others(db, sys_config, tick_cb=tick_cb)
+    _sync_to_others(db, sys_config, tick_cb=tick_cb, udp_tick=udp_tick)
     _yield_tick()
     _merge_records(db, sys_config, udp_tick=udp_tick)
     _yield_tick()
@@ -252,12 +252,12 @@ def replacement_allowed(status, body_complete, records, rows_valid, max_records)
     )
 
 
-def _http_post_json(url, payload_bytes, headers, is_pico, tick_cb=None):
+def _http_post_json(url, payload_bytes, headers, is_pico, tick_cb=None, udp_tick=None):
     if sys.platform == "rp2":
         import api_server
         import pico_http
 
-        result = pico_http.exchange(url, headers, payload_bytes, api_server.MAX_BODY_BYTES, tick_cb)
+        result = pico_http.exchange(url, headers, payload_bytes, api_server.MAX_BODY_BYTES, tick_cb, udp_tick=udp_tick)
         if not isinstance(result, dict) or result.get("status") != "success":
             raise ValueError("Unconfirmed sync write")
     elif is_pico:
@@ -285,7 +285,7 @@ def _http_post_json(url, payload_bytes, headers, is_pico, tick_cb=None):
                 raise RuntimeError(f"HTTP {status_code}")
 
 
-def _sync_to_others(db, sys_config, tick_cb=None):
+def _sync_to_others(db, sys_config, tick_cb=None, udp_tick=None):
     import api_server
 
     my_node_id = _get_node_id(sys_config)
@@ -316,6 +316,8 @@ def _sync_to_others(db, sys_config, tick_cb=None):
         cursor.execute("SELECT proxy_id, node_id, ip_address, port, is_active FROM other_proxies")
         all_proxies = cursor.fetchall()
         valid_proxy_ids = {pid for pid, nid, _ip, _pt, _act in all_proxies if nid is None or nid != my_node_id}
+        if udp_tick is not None:
+            udp_tick()
 
         cursor.execute(
             "SELECT source_proxy_id, hostname, ip_address, record_type, ttl FROM other_records WHERE ttl > 0"
@@ -342,6 +344,12 @@ def _sync_to_others(db, sys_config, tick_cb=None):
     if not proxies:
         return
 
+    if tick_cb is not None:
+        try:
+            tick_cb()
+        except Exception:
+            pass
+
     token = api_server.build_auth_token(sys_config, my_node_id)
     headers = {
         "Content-Type": "application/json",
@@ -353,6 +361,11 @@ def _sync_to_others(db, sys_config, tick_cb=None):
     data_records = json.dumps({"records": records}).encode("utf-8") if records else None
     hosts_sig = tuple(sorted(h["hostname"] for h in static_hosts)) if static_hosts else ()
     data_hosts = None
+    if tick_cb is not None:
+        try:
+            tick_cb()
+        except Exception:
+            pass
 
     for dest_node_id, proxy_ip, port in proxies:
         if dest_node_id == my_node_id:
@@ -372,7 +385,10 @@ def _sync_to_others(db, sys_config, tick_cb=None):
         if data_records:
             url = f"http://{actual_ip}:{actual_port}/api/other-records"
             try:
-                _http_post_json(url, data_records, headers, is_pico, tick_cb)
+                if udp_tick is not None:
+                    _http_post_json(url, data_records, headers, is_pico, tick_cb, udp_tick=udp_tick)
+                else:
+                    _http_post_json(url, data_records, headers, is_pico, tick_cb)
             except Exception as e:
                 logger.error(f"[_sync_to_others] Failed to sync records with {actual_ip}:{actual_port}: {e}")
             if tick_cb is not None:
@@ -387,7 +403,10 @@ def _sync_to_others(db, sys_config, tick_cb=None):
                 data_hosts = json.dumps({"hosts": static_hosts}).encode("utf-8")
             url = f"http://{actual_ip}:{actual_port}/api/static-hosts"
             try:
-                _http_post_json(url, data_hosts, headers, is_pico, tick_cb)
+                if udp_tick is not None:
+                    _http_post_json(url, data_hosts, headers, is_pico, tick_cb, udp_tick=udp_tick)
+                else:
+                    _http_post_json(url, data_hosts, headers, is_pico, tick_cb)
                 _STATIC_HOSTS_SYNC_STATE[endpoint_key] = (hosts_sig, 0)
             except Exception as e:
                 logger.error(f"[_sync_to_others] Failed to sync static_hosts with {actual_ip}:{actual_port}: {e}")
@@ -586,6 +605,11 @@ def _pull_from_others(db, sys_config, tick_cb=None, udp_tick=None):
             continue
 
         url = f"http://{ip}:{port}/api/merged-records"
+        if tick_cb is not None:
+            try:
+                tick_cb()
+            except Exception:
+                pass
         try:
             records = None
             status_code = None
@@ -593,7 +617,7 @@ def _pull_from_others(db, sys_config, tick_cb=None, udp_tick=None):
             if sys.platform == "rp2":
                 import pico_http
 
-                records = pico_http.exchange(url, headers, None, api_server.MAX_BODY_BYTES, tick_cb)
+                records = pico_http.exchange(url, headers, None, api_server.MAX_BODY_BYTES, tick_cb, udp_tick=udp_tick)
                 status_code = 200
                 body_complete = True
             elif is_pico:

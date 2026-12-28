@@ -65,6 +65,9 @@ def main():
     cases = {(port, role): [] for port in (5353, 5355) for role in hosts}
     failed = False
     tx = 1000
+    seq = 0
+    run_t0 = time.perf_counter()
+    print(f"START {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     for n in range(args.count + 1):
         for (port, role), samples in cases.items():
             tx += 1
@@ -75,7 +78,14 @@ def main():
             except OSError:
                 ms = -1
             if qtype == 1:
+                seq += 1
                 samples.append(ms)
+                if ms is None:
+                    elapsed_s = time.perf_counter() - run_t0
+                    print(
+                        f"TIMEOUT seq={seq} round={n + 1} port={port} role={role} elapsed_s={elapsed_s:.2f}",
+                        flush=True,
+                    )
             else:
                 valid = sorted(ms_a for ms_a in samples if ms_a is not None and ms_a >= 0)
                 p95 = valid[math.ceil(0.95 * len(valid)) - 1] if valid else math.inf
@@ -88,6 +98,7 @@ def main():
                     flush=True,
                 )
             time.sleep(max(0, 0.25 - (time.perf_counter() - start)))
+    print(f"END {time.strftime('%Y-%m-%d %H:%M:%S')} elapsed_s={time.perf_counter() - run_t0:.2f}", flush=True)
     return int(failed)
 
 

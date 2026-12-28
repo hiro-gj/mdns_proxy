@@ -146,11 +146,12 @@ def _is_valid_dns_label(label):
     return True
 
 
-def normalize_hostname(hostname, sys_config=None):
+def normalize_hostname(hostname, sys_config=None, domain=None):
     if not hostname or not isinstance(hostname, str):
         return None
     h = hostname.strip().rstrip(".").lower()
-    suffix = "." + get_mdns_domain(sys_config)
+    dom = domain if domain is not None else get_mdns_domain(sys_config)
+    suffix = "." + dom
     if h.endswith(suffix):
         h = h[: -len(suffix)]
     if not h or len(h) > 253:

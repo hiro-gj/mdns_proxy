@@ -85,13 +85,13 @@ class TestPicoSqliteAndWifiCrypto(unittest.TestCase):
                 "INSERT INTO self_records "
                 "(hostname, ip_address, record_type, ttl, resolution_method) "
                 "VALUES (?, ?, 'A', ?, ?)",
-                ("pico-node", "192.168.8.3", 120, "self_ip"),
+                ("pico-node", "192.0.2.3", 120, "self_ip"),
             )
             cur.execute(
                 "INSERT INTO self_records "
                 "(hostname, ip_address, record_type, ttl, resolution_method) "
                 "VALUES (?, ?, 'A', ?, ?)",
-                ("peer-pc", "192.168.8.53", 120, "pure_mdns"),
+                ("peer-pc", "192.0.2.53", 120, "pure_mdns"),
             )
             conn.commit()
 
@@ -100,7 +100,7 @@ class TestPicoSqliteAndWifiCrypto(unittest.TestCase):
                 "INSERT INTO self_records "
                 "(hostname, ip_address, record_type, ttl, resolution_method) "
                 "VALUES (?, ?, 'A', ?, ?)",
-                ("new-host", "192.168.8.60", 120, "pure_mdns"),
+                ("new-host", "192.0.2.60", 120, "pure_mdns"),
             )
             conn.commit()
 
@@ -121,7 +121,7 @@ class TestPicoSqliteAndWifiCrypto(unittest.TestCase):
 
             # static_hosts 変更時のみフラッシュへアトミック保存し、動的テーブルは含めない
             cur.execute("CREATE TABLE IF NOT EXISTS static_hosts (host_id INTEGER PRIMARY KEY)")
-            cur.execute("INSERT INTO static_hosts (hostname, ip_address) VALUES (?, ?)", ("nas-box", "192.168.8.90"))
+            cur.execute("INSERT INTO static_hosts (hostname, ip_address) VALUES (?, ?)", ("nas-box", "192.0.2.90"))
             conn.commit()
             self.assertTrue(os.path.exists(json_file))
             with open(json_file, "r", encoding="utf-8") as f:
@@ -451,7 +451,10 @@ class TestPicoSqliteAndWifiCrypto(unittest.TestCase):
             self.assertIn(b"400", sock.sent)
 
     def test_pico_udp_pair_and_rejoin_helpers(self):
+        from unittest import mock
+
         import main as proxy_main
+        import mdns_server
 
         seen = []
         turn = False
@@ -462,6 +465,34 @@ class TestPicoSqliteAndWifiCrypto(unittest.TestCase):
         self.assertEqual(proxy_main.rejoin_targets(False, False, False, True), (True, False))
         self.assertEqual(proxy_main.rejoin_targets(True, False, True, True), (True, True))
         self.assertEqual(proxy_main.rejoin_targets(False, True, True, True), (True, True))
+
+        # 4件満杯ドレイン(full=1)、部分ドレイン + OSError 集計、および結果コード分類の検証
+        addr = ("192.0.2.9", 5353)
+        stats = [0, 0, 0, 0, 0, 0]
+        with (
+            mock.patch.object(proxy_main, "_read_udp", side_effect=[(b"1", addr)] * 4),
+            mock.patch.object(
+                mdns_server,
+                "_handle_query",
+                side_effect=[
+                    mdns_server.R_ANSWERED,
+                    mdns_server.R_IGNORED,
+                    mdns_server.R_NOT_FOUND,
+                    mdns_server.R_SUPPRESSED,
+                ],
+            ),
+        ):
+            cnt, _max_ms, full, oserr = proxy_main.drain_udp_socket(object(), False, 4096, None, None, stats)
+        self.assertEqual((cnt, full, oserr), (4, 1, 0))
+        self.assertEqual(stats[1:], [1, 1, 1, 1, 0])
+
+        with (
+            mock.patch.object(proxy_main, "_read_udp", side_effect=[(b"2", addr), OSError("rx err")]),
+            mock.patch.object(mdns_server, "handle_query_llmnr", return_value=mdns_server.R_SEND_FAIL),
+        ):
+            cnt2, _max_ms2, full2, oserr2 = proxy_main.drain_udp_socket(object(), True, 1024, None, None, stats)
+        self.assertEqual((cnt2, full2, oserr2), (1, 0, 1))
+        self.assertEqual(stats[1:], [1, 1, 1, 1, 1])
 
     def test_pico_sqlite_ram_resident_zero_io_and_atomic_swap(self):
         import json
@@ -560,6 +591,91 @@ class TestPicoSqliteAndWifiCrypto(unittest.TestCase):
                 persisted = json.load(f)
             self.assertEqual(list(persisted.keys()), ["static_hosts"])
             self.assertEqual(len(persisted["static_hosts"]), 2)
+
+    def test_pico_lookup_index_parity_reentrancy_and_release(self):
+        import gc
+        from unittest import mock
+        import weakref
+
+        import database
+        import mdns_server
+        import scheduler
+
+        spec = importlib.util.spec_from_file_location("pico_sqlite_idx", os.path.join(SRC_DIR, "sqlite3.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class TrackedList(list):
+            pass
+
+        masks = [("192.0.2.1", "255.255.255.0")]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(database, "sqlite3", mod),
+            mock.patch.object(scheduler, "_get_my_ips_with_masks", return_value=masks),
+        ):
+            db = database.Database(db_path=os.path.join(tmp, "idx.sqlite3"))
+            db.init_db()
+            with db.connection() as conn:
+                cur = conn.cursor()
+                for i in range(10):
+                    cur.execute(
+                        "INSERT INTO self_records (hostname, ip_address, record_type, ttl, resolution_method) "
+                        "VALUES (?, ?, 'A', 90, 'pure_mdns')",
+                        (f"host-{i}", f"192.0.2.{10 + i}"),
+                    )
+                cur.executemany(
+                    "INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    ((1, f"host-{i}", f"198.51.100.{(i % 200) + 1}", "A", 60) for i in range(10, 100)),
+                )
+            scheduler._merge_records(db)
+
+            # 100件一致 + 未登録 + 空文字の102照会が全走査(ORDER BY付加で索引バイパス)と完全一致すること
+            for i in range(100):
+                got = mdns_server._lookup_record(db, f"host-{i}", "local")
+                self.assertIsNotNone(got)
+                with db.connection() as conn:
+                    full_rows = (
+                        conn.cursor()
+                        .execute(
+                            "SELECT ip_address, ttl, source_type, record_type FROM merged_records "
+                            "WHERE hostname = ? OR hostname = ? ORDER BY record_id",
+                            (f"host-{i}", f"host-{i}.local"),
+                        )
+                        .fetchall()
+                    )
+                self.assertEqual((got[0], got[1], got[2]), (full_rows[0][0], full_rows[0][1], full_rows[0][2]))
+                if i < 10:
+                    self.assertEqual(got[3], "pure_mdns")
+            self.assertIsNone(mdns_server._lookup_record(db, "unregistered-host", "local"))
+            self.assertIsNone(mdns_server._lookup_record(db, "", "local"))
+
+            # 旧確定表を TrackedList で索引化した後、再マージ中は旧データを返し commit 後は解放されること
+            store = mod._STORES[db.db_path.replace(".sqlite3", ".json")]
+            tracked_old = TrackedList(store.tables["merged_records"])
+            store.tables["merged_records"] = tracked_old
+            store.invalidate_index("merged_records")
+            self.assertEqual(mdns_server._lookup_record(db, "host-99", "local")[0], "198.51.100.100")
+            old_ref = weakref.ref(tracked_old)
+            del tracked_old
+
+            with db.connection() as conn:
+                conn.cursor().execute("DELETE FROM other_records WHERE hostname = ?", ("host-99",))
+
+            seen_during_merge = []
+
+            def tick_lookup():
+                rec = mdns_server._lookup_record(db, "host-99", "local")
+                seen_during_merge.append(rec[0] if rec else None)
+
+            scheduler._merge_records(db, udp_tick=tick_lookup)
+            self.assertGreaterEqual(len(seen_during_merge), 20)
+            self.assertEqual(set(seen_during_merge), {"198.51.100.100"})
+            self.assertIsNone(mdns_server._lookup_record(db, "host-99", "local"))
+
+            gc.collect()
+            self.assertIsNone(old_ref())
 
 
 if __name__ == "__main__":
