@@ -41,7 +41,7 @@ class TestDatabaseMigration(unittest.TestCase):
             conn.execute(
                 "INSERT INTO other_proxies "
                 "(node_id, ip_address, port, token, discovery_method) "
-                "VALUES ('', '192.168.10.10', 53080, 'tok1', 'fixed')"
+                "VALUES ('', '192.0.2.10', 53080, 'tok1', 'fixed')"
             )
             conn.commit()
             conn.close()
@@ -51,18 +51,18 @@ class TestDatabaseMigration(unittest.TestCase):
 
             with db.connection() as c:
                 cur = c.cursor()
-                cur.execute("SELECT node_id FROM other_proxies WHERE ip_address='192.168.10.10'")
+                cur.execute("SELECT node_id FROM other_proxies WHERE ip_address='192.0.2.10'")
                 self.assertIsNone(cur.fetchone()[0])
                 cur.execute(
                     "INSERT INTO other_proxies "
                     "(node_id, ip_address, port, token, discovery_method) "
-                    "VALUES ('nodeb222', '192.168.10.10', 53081, 'tok2', 'token')"
+                    "VALUES ('nodeb222', '192.0.2.10', 53081, 'tok2', 'token')"
                 )
 
             with mock.patch.dict(os.environ, {"MDNS_PROXY_BASE_DIR": tmp}, clear=False):
                 sys_ini = os.path.join(tmp, "system.ini")
                 with open(sys_ini, "w", encoding="utf-8") as f:
-                    f.write("[system]\nnode_id = \n[network]\nexternal_proxies = 192.168.20.10:53080\n")
+                    f.write("[system]\nnode_id = \n[network]\nexternal_proxies = 198.51.100.10:53080\n")
                 cfg = config.load_system_config()
                 nid = scheduler._get_node_id(cfg)
                 self.assertEqual(len(nid), 8)
@@ -71,8 +71,8 @@ class TestDatabaseMigration(unittest.TestCase):
                 with db.connection() as c:
                     rows = c.execute("SELECT ip_address, port FROM other_proxies").fetchall()
                 ips_ports = {(r[0], r[1]) for r in rows}
-                self.assertIn(("192.168.20.10", 53080), ips_ports)
-                self.assertNotIn(("192.168.10.10", 53080), ips_ports)
+                self.assertIn(("198.51.100.10", 53080), ips_ports)
+                self.assertNotIn(("192.0.2.10", 53080), ips_ports)
 
     def test_duplicate_ip_port_rows_deduplicated_on_init(self):
         import sqlite3 as std_sqlite3
@@ -97,12 +97,12 @@ class TestDatabaseMigration(unittest.TestCase):
             conn.execute(
                 "INSERT INTO other_proxies "
                 "(ip_address, port, token, discovery_method) "
-                "VALUES ('192.168.1.12', 53080, 'old1', 'fixed')"
+                "VALUES ('203.0.113.12', 53080, 'old1', 'fixed')"
             )
             conn.execute(
                 "INSERT INTO other_proxies "
                 "(ip_address, port, token, discovery_method) "
-                "VALUES ('192.168.1.12', 53080, 'new2', 'token')"
+                "VALUES ('203.0.113.12', 53080, 'new2', 'token')"
             )
             conn.commit()
             conn.close()
@@ -111,7 +111,7 @@ class TestDatabaseMigration(unittest.TestCase):
             db.init_db()
             with db.connection() as c:
                 rows = c.execute("SELECT ip_address, port, token FROM other_proxies").fetchall()
-            self.assertEqual(rows, [("192.168.1.12", 53080, "new2")])
+            self.assertEqual(rows, [("203.0.113.12", 53080, "new2")])
 
 
 if __name__ == "__main__":

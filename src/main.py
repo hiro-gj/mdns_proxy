@@ -1,4 +1,5 @@
 import os
+import select
 import sys
 import time
 
@@ -77,15 +78,13 @@ def service_udp_pair(mdns_sock, llmnr_sock, llmnr_first, serve_one):
     if llmnr_first and llmnr_sock is not None:
         serve_one(llmnr_sock, 1024)
     if mdns_sock is not None:
-        serve_one(mdns_sock, 4096)
+        serve_one(mdns_sock, 1536)
     if not llmnr_first and llmnr_sock is not None:
         serve_one(llmnr_sock, 1024)
     return not llmnr_first
 
 
 def _read_udp(sock, size):
-    import select
-
     # rp2 の recvfrom は待機だけでも引数長の連続領域を要求する。
     if not select.select([sock], [], [], 0)[0]:
         return None
@@ -96,6 +95,39 @@ def _read_udp(sock, size):
         # 通常の単一質問は小さい。縮小時は切り詰めた電文を処理しない。
         data, addr = sock.recvfrom(513)
         return (data, addr) if len(data) <= 512 else None
+
+
+def drain_udp_socket(target_sock, is_llmnr, buf_size, db, sys_config, udp_stat, local_ctx=None):
+    """単一UDPソケットを最大4件非ブロッキング処理し、(件数, 最大ms, 4件満杯int, OSError件数) を返す"""
+    served = 0
+    max_ms = 0
+    oserr = 0
+    for _ in range(4):
+        try:
+            packet = _read_udp(target_sock, buf_size)
+            if packet is None:
+                break
+            served += 1
+            t_udp = _monotonic_ms()
+            pkt_data, pkt_addr = packet
+            if is_llmnr:
+                result = mdns_server.handle_query_llmnr(
+                    db, target_sock, pkt_data, pkt_addr, sys_config, local_ctx=local_ctx
+                )
+            else:
+                result = mdns_server._handle_query(db, target_sock, pkt_data, pkt_addr, sys_config, local_ctx=local_ctx)
+            udp_stat[result if type(result) is int and 0 < result < 6 else 2] += 1
+            udp_dt = _elapsed_ms(t_udp)
+            if udp_dt > max_ms:
+                max_ms = udp_dt
+        except OSError:
+            oserr += 1
+            break
+        except Exception as udp_err:
+            tag = "LLMNR" if is_llmnr else "mDNS"
+            logger.error(f"{tag} Error in main loop: {udp_err}")
+            break
+    return served, max_ms, 1 if served == 4 else 0, oserr
 
 
 def rejoin_targets(ip_changed, reconnected, mdns_ok, llmnr_ok):
@@ -261,6 +293,7 @@ def main():
             mdns_sock = mdns_server._setup_socket(sys_config)
             llmnr_sock = mdns_server.setup_socket_llmnr(sys_config)
             bound_ips = mdns_server._get_my_lan_ips(sys_config)
+            local_ctx = mdns_server.build_query_context(sys_config, bound_ips)
             if hasattr(sqlite3, "consume_stats"):
                 sqlite3.consume_stats()
             pico_http.consume_stats()
@@ -274,7 +307,13 @@ def main():
             cycle_min_free = gc.mem_free()
             cycle_udp_count = 0
             cycle_udp_max_ms = 0
+            cycle_udp_full = 0
+            cycle_udp_oserr = 0
+            udp_stat = [0, 0, 0, 0, 0, 0]
+            udp_tick_max_ms = 0
+            wait_gap_ms = 0
             last_udp_poll = _monotonic_ms()
+            last_udp_end = last_udp_poll
             poll_gap_ms = 0
 
             def _track_free_mem():
@@ -284,38 +323,36 @@ def main():
                     cycle_min_free = free_now
 
             def _serve_udp_once(target_sock, buf_size):
-                nonlocal cycle_udp_count, cycle_udp_max_ms
-                served = False
-                for _ in range(4):
-                    try:
-                        packet = _read_udp(target_sock, buf_size)
-                        if packet is None:
-                            break
-                        served = True
-                        t_udp = _monotonic_ms()
-                        pkt_data, pkt_addr = packet
-                        if target_sock is llmnr_sock:
-                            mdns_server.handle_query_llmnr(db, target_sock, pkt_data, pkt_addr, sys_config)
-                        else:
-                            mdns_server._handle_query(db, target_sock, pkt_data, pkt_addr, sys_config)
-                        udp_dt = _elapsed_ms(t_udp)
-                        cycle_udp_count += 1
-                        if udp_dt > cycle_udp_max_ms:
-                            cycle_udp_max_ms = udp_dt
-                    except OSError:
-                        break
-                    except Exception as udp_err:
-                        tag = "LLMNR" if target_sock is llmnr_sock else "mDNS"
-                        logger.error(f"{tag} Error in main loop: {udp_err}")
-                        break
-                return served
+                nonlocal cycle_udp_count, cycle_udp_max_ms, cycle_udp_full, cycle_udp_oserr
+                cnt, max_dt, full, oserr = drain_udp_socket(
+                    target_sock,
+                    target_sock is llmnr_sock,
+                    buf_size,
+                    db,
+                    sys_config,
+                    udp_stat,
+                    local_ctx=local_ctx,
+                )
+                cycle_udp_count += cnt
+                if max_dt > cycle_udp_max_ms:
+                    cycle_udp_max_ms = max_dt
+                cycle_udp_full += full
+                cycle_udp_oserr += oserr
+                return cnt > 0
 
             def _udp_tick():
                 # DB 更新や受信ハンドラーの途中では HTTP 処理に再入しない。
-                nonlocal last_udp_poll, poll_gap_ms, llmnr_first
+                nonlocal last_udp_poll, last_udp_end, poll_gap_ms, wait_gap_ms, udp_tick_max_ms, llmnr_first
                 poll_gap_ms = max(poll_gap_ms, _elapsed_ms(last_udp_poll))
+                wait_gap_ms = max(wait_gap_ms, _elapsed_ms(last_udp_end))
                 last_udp_poll = _monotonic_ms()
-                llmnr_first = service_udp_pair(mdns_sock, llmnr_sock, llmnr_first, _serve_udp_once)
+                for _ in range(2):
+                    prev_cnt = cycle_udp_count
+                    llmnr_first = service_udp_pair(mdns_sock, llmnr_sock, llmnr_first, _serve_udp_once)
+                    if cycle_udp_count == prev_cnt:
+                        break
+                udp_tick_max_ms = max(udp_tick_max_ms, _elapsed_ms(last_udp_poll))
+                last_udp_end = _monotonic_ms()
 
             server.udp_tick = _udp_tick
 
@@ -374,6 +411,8 @@ def main():
                         llmnr_sock = mdns_server.setup_socket_llmnr(sys_config)
                     if rejoin_mdns or rejoin_llmnr:
                         bound_ips = current_ips
+                    local_ctx = mdns_server.build_query_context(sys_config, current_ips or bound_ips)
+                    _udp_tick()
 
                 if server:
                     try:
@@ -413,7 +452,9 @@ def main():
                     )
                     logger.info(
                         "[Pico Metrics] cycle_ms=%d db_loads=%d db_saves=%d save_failures=%d save_max_ms=%d "
-                        "min_free=%d tcp_out=%d tcp_fail=%d tcp_in=%d udp_cnt=%d udp_max_ms=%d poll_gap_ms=%d enomem=%s"
+                        "min_free=%d tcp_out=%d tcp_fail=%d tcp_in=%d udp_cnt=%d udp_max_ms=%d poll_gap_ms=%d "
+                        "enomem=%s udp_ans=%d udp_ign=%d udp_miss=%d udp_sup=%d udp_txfail=%d udp_full=%d "
+                        "udp_oserr=%d udp_tick_max_ms=%d wait_gap_ms=%d"
                         % (
                             cycle_ms,
                             db_st.get("loads", 0),
@@ -428,12 +469,28 @@ def main():
                             cycle_udp_max_ms,
                             poll_gap_ms,
                             enomem_summary,
+                            udp_stat[1],
+                            udp_stat[2],
+                            udp_stat[3],
+                            udp_stat[4],
+                            udp_stat[5],
+                            cycle_udp_full,
+                            cycle_udp_oserr,
+                            udp_tick_max_ms,
+                            wait_gap_ms,
                         )
                     )
                     cycle_min_free = gc.mem_free()
                     cycle_udp_count = 0
                     cycle_udp_max_ms = 0
+                    cycle_udp_full = 0
+                    cycle_udp_oserr = 0
+                    for idx_st in range(1, 6):
+                        udp_stat[idx_st] = 0
+                    udp_tick_max_ms = 0
+                    wait_gap_ms = 0
                     poll_gap_ms = 0
+                    _udp_tick()
 
                 if hasattr(time, "sleep_ms"):
                     time.sleep_ms(2)

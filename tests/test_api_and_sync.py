@@ -30,6 +30,16 @@ class TestHmacApiSyncAndTtl(unittest.TestCase):
             fb_hex = api_server._hmac_sha256_hex(key, msg)
         self.assertEqual(std_hex, fb_hex)
 
+        # rp2 経路（動的 import hmac 非実行）および 64B 超の別鍵切替時も標準実装と一致すること
+        long_key = b"K" * 80
+        std_long = api_server._hmac_sha256_hex(long_key, msg)
+        with (
+            mock.patch.object(sys, "platform", "rp2"),
+            mock.patch.dict(sys.modules, {"hmac": None}),
+        ):
+            self.assertEqual(api_server._hmac_sha256_hex(key, msg), std_hex)
+            self.assertEqual(api_server._hmac_sha256_hex(long_key, msg), std_long)
+
     def test_two_node_authenticated_sync_and_ttl_preservation(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_b = database.Database(db_path=os.path.join(tmp, "node_b.sqlite3"))
@@ -83,19 +93,19 @@ class TestHmacApiSyncAndTtl(unittest.TestCase):
                     "records": [
                         {
                             "hostname": "proxy-seg-a",
-                            "ip_address": "192.168.1.12",
+                            "ip_address": "198.51.100.12",
                             "record_type": "A",
                             "ttl": 80,
                             "source_type": "self",
                         },
                         {
                             "hostname": "same-seg-pico",
-                            "ip_address": "192.168.10.50",
+                            "ip_address": "203.0.113.50",
                             "record_type": "A",
                             "ttl": 120,
                             "source_type": "self",
                         },
-                        {"hostname": "bad_host!", "ip_address": "192.168.1.99", "record_type": "A", "ttl": 120},
+                        {"hostname": "bad_host!", "ip_address": "198.51.100.99", "record_type": "A", "ttl": 120},
                         {"hostname": "loopback-inject", "ip_address": "127.0.0.1", "record_type": "A", "ttl": 120},
                     ]
                 }
@@ -112,8 +122,11 @@ class TestHmacApiSyncAndTtl(unittest.TestCase):
                     method="POST",
                 )
                 with (
-                    mock.patch("mdns_server._get_my_lan_ips", return_value=["192.168.10.237"]),
-                    mock.patch("scheduler._get_my_ips_with_masks", return_value=[("192.168.10.237", "255.255.248.0")]),
+                    mock.patch("mdns_server._get_my_lan_ips", return_value=["203.0.113.10"]),
+                    mock.patch(
+                        "scheduler._get_my_ips_with_masks",
+                        return_value=[("203.0.113.10", "255.255.255.128")],
+                    ),
                 ):
                     with urllib.request.urlopen(good_req, timeout=3) as resp:
                         self.assertEqual(resp.status, 201)
@@ -124,11 +137,11 @@ class TestHmacApiSyncAndTtl(unittest.TestCase):
                 with urllib.request.urlopen(get_req, timeout=3) as g_resp:
                     merged = {r["hostname"]: r for r in json.loads(g_resp.read().decode("utf-8"))}
                 self.assertEqual(len(merged), 2)
-                self.assertEqual(merged["proxy-seg-a"]["ip_address"], "192.168.1.12")
+                self.assertEqual(merged["proxy-seg-a"]["ip_address"], "198.51.100.12")
                 self.assertEqual(merged["proxy-seg-a"]["ttl"], 80)
                 self.assertEqual(merged["proxy-seg-a"]["source_type"], "other")
-                # 同一サブネット (192.168.8.0/21) のIPは other_records 経由でも 'self' と判定されること (PR #29準拠)
-                self.assertEqual(merged["same-seg-pico"]["ip_address"], "192.168.10.50")
+                # 同一サブネット (203.0.113.0/25) のIPは other_records 経由でも 'self' と判定されること (PR #29準拠)
+                self.assertEqual(merged["same-seg-pico"]["ip_address"], "203.0.113.50")
                 self.assertEqual(merged["same-seg-pico"]["source_type"], "self")
             finally:
                 srv_b.shutdown()

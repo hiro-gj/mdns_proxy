@@ -99,6 +99,18 @@ class TestPicoHttp(unittest.TestCase):
         self.assertEqual(st2["enomem_socket"], 4)
         self.assertEqual(st2["tcp_fail"], 1)
 
+    def test_udp_tick_drains_even_when_socket_immediately_ready(self):
+        utick = mock.Mock()
+        self.sock.recv.side_effect = [
+            b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n",
+            b"[",
+            b" ",
+            b"]\n",
+        ]
+        self.assertEqual(pico_http.exchange(self.url, {}, None, 16, self.tick, udp_tick=utick), [])
+        self.tick.assert_not_called()
+        self.assertGreaterEqual(utick.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

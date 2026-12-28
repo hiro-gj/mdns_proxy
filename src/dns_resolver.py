@@ -16,6 +16,18 @@ except ImportError:
     import random as _rand
 
 
+def _mono_ms():
+    if hasattr(time, "ticks_ms"):
+        return time.ticks_ms()
+    return int(time.monotonic() * 1000)
+
+
+def _elapsed_ms(start_ms):
+    if hasattr(time, "ticks_diff"):
+        return time.ticks_diff(time.ticks_ms(), start_ms)
+    return int(time.monotonic() * 1000) - start_ms
+
+
 def is_loopback(ip_str):
     try:
         return ipaddress.ip_address(ip_str).is_loopback
@@ -56,8 +68,13 @@ def _parse_dns_name(data, offset):
     return ".".join(parts), init_offset
 
 
-def _send_queries_for_targets(sock, qnames, qclass=0x8001):
-    for qname in qnames:
+def _send_queries_for_targets(sock, qnames, qclass=0x8001, tick_cb=None):
+    for idx, qname in enumerate(qnames):
+        if tick_cb is not None and idx > 0 and idx % 2 == 0:
+            try:
+                tick_cb()
+            except Exception:
+                pass
         tx_id = _rand.randint(0, 65535)
         qbytes = b"".join(bytes([len(p)]) + p.encode("utf-8") for p in qname.split(".")) + b"\x00"
         pkt = struct.pack("!HHHHHH", tx_id, 0, 1, 0, 0, 0) + qbytes + struct.pack("!HH", 1, qclass)
@@ -65,6 +82,11 @@ def _send_queries_for_targets(sock, qnames, qclass=0x8001):
             sock.sendto(pkt, (mdns_server.MDNS_ADDR, mdns_server.MDNS_PORT))
         except Exception as e:
             logger.debug(f"[DNS Resolver] sendto failed for {qname}: {e}")
+    if tick_cb is not None and qnames:
+        try:
+            tick_cb()
+        except Exception:
+            pass
 
 
 def _batch_mdns_query(base_hostnames, ignore_ips, sys_config=None, timeout_sec=2.0, tick_cb=None):
@@ -85,28 +107,33 @@ def _batch_mdns_query(base_hostnames, ignore_ips, sys_config=None, timeout_sec=2
     sock.settimeout(0.015 if sys.platform == "rp2" else 0.15)
     try:
         sock.bind(("0.0.0.0" if sys.platform == "rp2" else "", 0))
+        ipproto_ip = getattr(socket, "IPPROTO_IP", 0)
+        try:
+            ip_mcast_loop = getattr(socket, "IP_MULTICAST_LOOP", 11)
+            sock.setsockopt(ipproto_ip, ip_mcast_loop, 0)
+        except Exception:
+            pass
         try:
             lan_ips = mdns_server._get_my_lan_ips(sys_config)
             if lan_ips:
-                ipproto_ip = getattr(socket, "IPPROTO_IP", 0)
                 ip_mcast_if = getattr(socket, "IP_MULTICAST_IF", 9)
                 sock.setsockopt(ipproto_ip, ip_mcast_if, mdns_server._inet_aton_bytes(lan_ips[0]))
         except Exception:
             pass
 
-        _send_queries_for_targets(sock, list(primary_wanted.keys()), qclass=0x8001)
+        _send_queries_for_targets(sock, list(primary_wanted.keys()), qclass=0x8001, tick_cb=tick_cb)
         resent = False
-        start_ts = time.time()
-        deadline = start_ts + timeout_sec
+        start_ms = _mono_ms()
+        timeout_ms = int(timeout_sec * 1000)
+        resend_ms = int(min(0.7, timeout_sec * 0.4) * 1000)
 
-        while time.time() < deadline and len(found) < len(primary_wanted):
+        while _elapsed_ms(start_ms) < timeout_ms and len(found) < len(primary_wanted):
             if tick_cb is not None:
                 try:
                     tick_cb()
                 except Exception:
                     pass
-            now = time.time()
-            if not resent and (now - start_ts) >= min(0.7, timeout_sec * 0.4):
+            if not resent and _elapsed_ms(start_ms) >= resend_ms:
                 rem_queries = []
                 for qn, h in primary_wanted.items():
                     if h not in found:
@@ -114,7 +141,7 @@ def _batch_mdns_query(base_hostnames, ignore_ips, sys_config=None, timeout_sec=2
                         rem_queries.append(f"{h}-2.{domain}".lower())
                         rem_queries.append(f"{h}-3.{domain}".lower())
                 if rem_queries:
-                    _send_queries_for_targets(sock, rem_queries, qclass=0x0001)
+                    _send_queries_for_targets(sock, rem_queries, qclass=0x0001, tick_cb=tick_cb)
                 resent = True
 
             try:
@@ -213,7 +240,7 @@ def _fallback_resolve_host(norm_host, ignore_ips, sys_config=None, my_subnets=No
     return None, None
 
 
-def resolve_all(db, sys_config, tick_cb=None):
+def resolve_all(db, sys_config, tick_cb=None, udp_tick=None):
     """static_hosts をDBロック非保持で一括名前解決し、自ノード自身のホスト名とともに self_records を更新する"""
     import scheduler
 
@@ -229,6 +256,12 @@ def resolve_all(db, sys_config, tick_cb=None):
         hosts = cursor.fetchall()
         cursor.execute("SELECT hostname, ip_address FROM other_records WHERE ttl > 0")
         other_rows = cursor.fetchall()
+
+    if tick_cb is not None:
+        try:
+            tick_cb()
+        except Exception:
+            pass
 
     other_ips_by_host = {}
     for oh, oip in other_rows:
@@ -283,12 +316,20 @@ def resolve_all(db, sys_config, tick_cb=None):
         if ip and is_valid_lan_ipv4(ip):
             resolved_map[norm_host] = (ip, method)
 
+    if tick_cb is not None:
+        try:
+            tick_cb()
+        except Exception:
+            pass
+
     with db.connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT hostname FROM self_records")
         existing = set(r[0] for r in cursor.fetchall())
 
-        for host_key, (ip, method) in resolved_map.items():
+        for idx_w, (host_key, (ip, method)) in enumerate(resolved_map.items()):
+            if udp_tick is not None and idx_w > 0 and idx_w % 2 == 0:
+                udp_tick()
             if host_key in existing:
                 cursor.execute(
                     "UPDATE self_records SET ip_address=?, ttl=?, resolution_method=?, "

@@ -142,6 +142,10 @@ else:
             raise
 
     VOLATILE_TABLES = ("self_records", "other_records", "merged_records", "other_proxies")
+    _LOOKUP_MERGED_SQL = (
+        "SELECT ip_address, ttl, source_type, record_type FROM merged_records WHERE hostname = ? OR hostname = ?"
+    )
+    _LOOKUP_SELF_METHOD_SQL = "SELECT resolution_method FROM self_records WHERE hostname = ? OR hostname = ?"
 
     _STATS = {
         "loads": 0,
@@ -271,8 +275,52 @@ else:
             self.loaded = False
             self.load_error = None
             self.primary_conn = None
+            self._index_rows = {}
+            self._host_indexes = {}
+
+        def invalidate_index(self, table_name=None):
+            if table_name is None:
+                self._index_rows.clear()
+                self._host_indexes.clear()
+            else:
+                self._index_rows.pop(table_name, None)
+                self._host_indexes.pop(table_name, None)
+
+        def lookup_by_hostname_pair(self, table_name, k0, k1):
+            rows = self.tables.get(table_name)
+            if not rows:
+                self._index_rows.pop(table_name, None)
+                self._host_indexes.pop(table_name, None)
+                return ()
+            if self._index_rows.get(table_name) is not rows:
+                idx = {}
+                for pos, row in enumerate(rows):
+                    h = row.get("hostname")
+                    if h is None:
+                        continue
+                    key = h if type(h) is str else str(int(h) if isinstance(h, bool) else h)
+                    bucket = idx.get(key)
+                    if bucket is None:
+                        idx[key] = [(pos, row)]
+                    else:
+                        bucket.append((pos, row))
+                self._index_rows[table_name] = rows
+                self._host_indexes[table_name] = idx
+            else:
+                idx = self._host_indexes[table_name]
+
+            if k0 == k1:
+                return idx.get(k0, ())
+            h0 = idx.get(k0)
+            h1 = idx.get(k1)
+            if h0 and h1:
+                combined = h0 + h1
+                combined.sort(key=lambda item: item[0])
+                return combined
+            return h0 or h1 or ()
 
         def load_from_disk(self):
+            self.invalidate_index()
             json_path = self.json_path
             bak_path = json_path + ".bak"
             try:
@@ -412,6 +460,7 @@ else:
                 for tbl in list(self._table_dirty):
                     if tbl in self._staged:
                         self._store.tables[tbl] = self._staged[tbl]
+                        self._store.invalidate_index(tbl)
                 self._staged.clear()
                 self._table_dirty.clear()
                 self.dirty = False
@@ -436,6 +485,7 @@ else:
                 for tbl in list(self._table_dirty):
                     if tbl in self._staged:
                         self._store.tables[tbl] = self._staged[tbl]
+                        self._store.invalidate_index(tbl)
                 self._staged.clear()
                 self._table_dirty.clear()
                 self.dirty = False
@@ -551,6 +601,26 @@ else:
             self.results = []
             self.index = 0
             self.rowcount = 0
+
+            if (
+                (sql == _LOOKUP_MERGED_SQL or sql == _LOOKUP_SELF_METHOD_SQL)
+                and isinstance(params, (tuple, list))
+                and len(params) == 2
+                and type(params[0]) is str
+                and type(params[1]) is str
+            ):
+                is_merged = sql == _LOOKUP_MERGED_SQL
+                tbl_key = "merged_records" if is_merged else "self_records"
+                if tbl_key not in self.connection._staged:
+                    hits = self.connection._store.lookup_by_hostname_pair(tbl_key, params[0], params[1])
+                    if is_merged:
+                        self.results = [
+                            (r.get("ip_address"), r.get("ttl"), r.get("source_type"), r.get("record_type"))
+                            for _, r in hits
+                        ]
+                    else:
+                        self.results = [(r.get("resolution_method"),) for _, r in hits]
+                    return self
 
             sql_clean = " ".join(sql.strip().split())
             if not sql_clean:

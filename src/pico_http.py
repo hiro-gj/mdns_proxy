@@ -91,7 +91,7 @@ def _recv(sock, size, start, tick):
                 raise
 
 
-def _response(sock, expected, limit, start, tick):
+def _response(sock, expected, limit, start, tick, udp_tick=None):
     head = bytearray()
     while True:
         part = _recv(sock, 512, start, tick)
@@ -103,6 +103,8 @@ def _response(sock, expected, limit, start, tick):
             raise ValueError("Oversized HTTP header")
         if end >= 0:
             break
+    if udp_tick is not None:
+        udp_tick()
     lines = bytes(head[:end]).split(b"\r\n")
     status = lines[0].split()
     if len(status) < 2 or status[0] not in (b"HTTP/1.0", b"HTTP/1.1") or status[1] != str(expected).encode():
@@ -124,19 +126,25 @@ def _response(sock, expected, limit, start, tick):
     body.write(head[end + 4 :])
     del head, lines
     # 固定長の本文を受け取った時点で完了。FIN の到着を待たない。
+    chunks_read = 0
     while body.tell() < length:
         part = _recv(sock, min(512, length - body.tell()), start, tick)
         if not part:
             break
         body.write(part)
+        chunks_read += 1
+        if udp_tick is not None and chunks_read % 2 == 0:
+            udp_tick()
     if body.tell() != length:
         raise ValueError("Incomplete or excessive sync payload")
     _remaining(start)
+    if udp_tick is not None:
+        udp_tick()
     body.seek(0)
     return json.load(body)
 
 
-def exchange(url, headers, payload, limit, tick):
+def exchange(url, headers, payload, limit, tick, udp_tick=None):
     if not url.startswith("http://"):
         raise ValueError("Expected internal HTTP endpoint")
     peer, path = url[7:].split("/", 1)
@@ -183,9 +191,13 @@ def exchange(url, headers, payload, limit, tick):
                     _STATS["enomem_connect"] += 1
                 raise
         _send(sock, request, start, tick)
+        if udp_tick is not None:
+            udp_tick()
         if payload is not None:
             _send(sock, payload, start, tick)
-        res = _response(sock, 200 if payload is None else 201, limit, start, tick)
+            if udp_tick is not None:
+                udp_tick()
+        res = _response(sock, 200 if payload is None else 201, limit, start, tick, udp_tick=udp_tick)
         _STATS["tcp_out"] += 1
         return res
     except Exception:

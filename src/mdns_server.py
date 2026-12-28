@@ -30,6 +30,12 @@ MDNS_PORT = 5353
 LLMNR_ADDR = "224.0.0.252"
 LLMNR_PORT = 5355
 
+R_ANSWERED = 1
+R_IGNORED = 2
+R_NOT_FOUND = 3
+R_SUPPRESSED = 4
+R_SEND_FAIL = 5
+
 
 def _is_valid_lan_ipv4(ip_str):
     return is_valid_lan_ipv4(ip_str)
@@ -127,6 +133,15 @@ def get_my_canonical_hostname(sys_config=None):
         sys_config, "system", "default_hostname", env_key="MDNS_DEFAULT_HOSTNAME", fallback="mdns-proxy"
     )
     return normalize_hostname(fb, sys_config) or "mdns-proxy"
+
+
+def build_query_context(sys_config=None, lan_ips=None):
+    """クエリ応答ホットパス向けに (domain, my_host, my_lan_ips, default_ttl) を構築する"""
+    domain = get_mdns_domain(sys_config)
+    my_host = get_my_canonical_hostname(sys_config)
+    ips = tuple(lan_ips) if lan_ips is not None else tuple(_get_my_lan_ips(sys_config))
+    default_ttl = get_int_cfg(sys_config, "system", "ttl", env_key="MDNS_TTL", fallback=120, min_val=10)
+    return domain, my_host, ips, default_ttl
 
 
 def is_service_discovery_query(qname):
@@ -316,7 +331,7 @@ def _lookup_record(db, norm_host, domain):
     return None
 
 
-def parse_llmnr_query(data, sys_config=None):
+def parse_llmnr_query(data, sys_config=None, domain=None):
     """RFC 4795 の標準単一質問 LLMNR クエリを厳密に解析する（圧縮参照・不正ラベル・途中切れを拒否）"""
     if not 19 <= len(data) <= 271:
         return None
@@ -348,33 +363,37 @@ def parse_llmnr_query(data, sys_config=None):
         return None
 
     name = ".".join(labels).lower()
-    base = normalize_hostname(name, sys_config)
+    dom = domain if domain is not None else get_mdns_domain(sys_config)
+    base = normalize_hostname(name, sys_config, domain=dom)
     if not base or "." in base:
         return None
-    domain = get_mdns_domain(sys_config)
-    if name not in (base, f"{base}.{domain}"):
+    if name not in (base, f"{base}.{dom}"):
         return None
     return tx_id, name, base, qtype, data[12:pos]
 
 
-def handle_query_llmnr(db, sock, data, addr, sys_config=None):
+def handle_query_llmnr(db, sock, data, addr, sys_config=None, local_ctx=None):
     try:
-        parsed = parse_llmnr_query(data, sys_config)
+        ctx_domain = local_ctx[0] if local_ctx is not None else None
+        parsed = parse_llmnr_query(data, sys_config, domain=ctx_domain)
         if parsed is None:
-            return
+            return R_IGNORED
         tx_id, queried_hostname, norm_host, qtype, wire_name = parsed
 
         # IPv4専用プロキシとして A(1) / ANY(255) のみ応答候補とし、AAAA(28) 等への誤った A レコード応答を防止
         if qtype not in (1, 255):
-            return
+            return R_IGNORED
 
         if is_service_discovery_query(queried_hostname):
-            return
+            return R_IGNORED
 
-        domain = get_mdns_domain(sys_config)
-        my_host = get_my_canonical_hostname(sys_config)
-        my_lan_ips = _get_my_lan_ips(sys_config)
-        default_ttl = get_int_cfg(sys_config, "system", "ttl", env_key="MDNS_TTL", fallback=120, min_val=10)
+        if local_ctx is not None:
+            domain, my_host, my_lan_ips, default_ttl = local_ctx
+        else:
+            domain = get_mdns_domain(sys_config)
+            my_host = get_my_canonical_hostname(sys_config)
+            my_lan_ips = _get_my_lan_ips(sys_config)
+            default_ttl = get_int_cfg(sys_config, "system", "ttl", env_key="MDNS_TTL", fallback=120, min_val=10)
 
         ip = None
         ttl = 30
@@ -386,26 +405,34 @@ def handle_query_llmnr(db, sock, data, addr, sys_config=None):
             if rec:
                 ip, ttl = rec[0], rec[1]
 
-        if ip and _is_valid_lan_ipv4(ip):
-            ip_bytes = bytes([int(p) for p in ip.split(".")])
-            if ip != ".".join(str(b) for b in ip_bytes):
-                return
-            header = struct.pack("!HHHHHH", tx_id, 0x8000, 1, 1, 0, 0)
-            question = wire_name + struct.pack("!HH", qtype, 1)
+        if not ip or not _is_valid_lan_ipv4(ip):
+            return R_NOT_FOUND
 
-            ans_name_parts = queried_hostname.strip(".").split(".")
-            if len(ans_name_parts) == 1 or ans_name_parts[-1].lower() != domain:
-                ans_name_parts.append(domain)
+        ip_bytes = bytes([int(p) for p in ip.split(".")])
+        if ip != ".".join(str(b) for b in ip_bytes):
+            return R_NOT_FOUND
+        header = struct.pack("!HHHHHH", tx_id, 0x8000, 1, 1, 0, 0)
+        question = wire_name + struct.pack("!HH", qtype, 1)
 
-            ans_name_bytes = b"".join(bytes([len(p)]) + p.encode("utf-8") for p in ans_name_parts) + b"\x00"
-            safe_ttl = ttl if type(ttl) is int and 0 < ttl <= 0xFFFFFFFF else 30
-            answer = ans_name_bytes + struct.pack("!HHLH4s", 1, 1, safe_ttl, 4, ip_bytes)
+        ans_name_parts = queried_hostname.strip(".").split(".")
+        if len(ans_name_parts) == 1 or ans_name_parts[-1].lower() != domain:
+            ans_name_parts.append(domain)
 
-            sock.sendto(header + question + answer, addr)
-            if sys.platform != "rp2":
-                logger.debug("[LLMNR Server] Sent A response")
+        ans_name_bytes = b"".join(bytes([len(p)]) + p.encode("utf-8") for p in ans_name_parts) + b"\x00"
+        safe_ttl = ttl if type(ttl) is int and 0 < ttl <= 0xFFFFFFFF else 30
+        answer = ans_name_bytes + struct.pack("!HHLH4s", 1, 1, safe_ttl, 4, ip_bytes)
     except Exception as e:
         logger.error(f"[LLMNR Server] Error: {e}")
+        return R_IGNORED
+
+    try:
+        sock.sendto(header + question + answer, addr)
+        if sys.platform != "rp2":
+            logger.debug("[LLMNR Server] Sent A response")
+        return R_ANSWERED
+    except Exception as e:
+        logger.error(f"[LLMNR Server] Error: {e}")
+        return R_SEND_FAIL
 
 
 def listen_llmnr(db, sys_config=None):
@@ -462,33 +489,41 @@ def _parse_mdns_question(data):
     return None
 
 
-def _handle_query(db, sock, data, addr, sys_config=None):
+def _handle_query(db, sock, data, addr, sys_config=None, local_ctx=None):
     parsed = _parse_mdns_question(data)
     if parsed is None:
-        return
+        return R_IGNORED
     queried_hostname, qtype = parsed
 
-    domain = get_mdns_domain(sys_config)
-    norm_host = normalize_hostname(queried_hostname, sys_config)
+    if local_ctx is not None:
+        domain, my_host, my_lan_ips, default_ttl = local_ctx
+    else:
+        domain = get_mdns_domain(sys_config)
+        my_host = None
+        my_lan_ips = None
+        default_ttl = None
+    norm_host = normalize_hostname(queried_hostname, sys_config, domain=domain)
     if not norm_host:
-        return
+        return R_IGNORED
 
     q_clean = queried_hostname.strip().rstrip(".").lower()
     if q_clean != norm_host and q_clean != f"{norm_host}.{domain}":
-        return
+        return R_IGNORED
 
     is_loop = addr[0].startswith("127.") or addr[0] == "::1"
-    my_lan_ips = _get_my_lan_ips(sys_config)
-    my_host = get_my_canonical_hostname(sys_config)
+    if my_lan_ips is None:
+        my_lan_ips = _get_my_lan_ips(sys_config)
+        my_host = get_my_canonical_hostname(sys_config)
     is_query_for_me = norm_host == my_host
     is_from_self_ip = is_loop or (addr[0] in my_lan_ips)
     nscount = (data[8] << 8) | data[9]
 
     # RFC 6762 Probe クエリ(nscount>0)や自ノードポート5353からの自己問い合わせには応答しない
     if nscount > 0 or (is_from_self_ip and is_query_for_me and addr[1] == MDNS_PORT):
-        return
+        return R_SUPPRESSED
 
-    default_ttl = get_int_cfg(sys_config, "system", "ttl", env_key="MDNS_TTL", fallback=120, min_val=10)
+    if default_ttl is None:
+        default_ttl = get_int_cfg(sys_config, "system", "ttl", env_key="MDNS_TTL", fallback=120, min_val=10)
     ip = None
     ttl = default_ttl
     source_type = "self"
@@ -503,16 +538,16 @@ def _handle_query(db, sock, data, addr, sys_config=None):
             ip, ttl, source_type, method = rec
 
     if not ip or not _is_valid_lan_ipv4(ip):
-        return
+        return R_NOT_FOUND
 
     # 同一セグメントの実機と重複応答しない。
     if not is_query_for_me and source_type == "self" and method == "pure_mdns" and not is_from_self_ip:
-        return
+        return R_SUPPRESSED
 
     include_question = addr[1] != MDNS_PORT
     response = _build_response(data[:2], queried_hostname, ip, ttl, qtype, include_question)
     if not response:
-        return
+        return R_IGNORED
 
     try:
         sock.sendto(response, addr)
@@ -523,8 +558,10 @@ def _handle_query(db, sock, data, addr, sys_config=None):
                 logger.warning(f"[mDNS Server] Failed to send multicast: {me}")
         if sys.platform != "rp2":
             logger.debug("[mDNS Server] Sent A response")
+        return R_ANSWERED
     except Exception as e:
         logger.error(f"[mDNS Server] Failed to send response: {e}")
+        return R_SEND_FAIL
 
 
 def _build_response(tx_id, hostname, ip, ttl, qtype, include_question):

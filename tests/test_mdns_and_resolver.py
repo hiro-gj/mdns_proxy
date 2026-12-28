@@ -73,7 +73,7 @@ class TestMdnsAndResolver(unittest.TestCase):
                 conn.execute(
                     "INSERT INTO merged_records "
                     "(hostname, ip_address, record_type, ttl, source_type, source_record_id) "
-                    "VALUES ('remote-box', '192.168.20.55', 'A', 120, 'other', 1)"
+                    "VALUES ('remote-box', '198.51.100.55', 'A', 120, 'other', 1)"
                 )
 
             cfg = config.SimpleConfigParser()
@@ -86,20 +86,39 @@ class TestMdnsAndResolver(unittest.TestCase):
                     sent_packets.append((data, addr))
 
             with (
-                mock.patch("mdns_server._get_my_lan_ips", return_value=["192.168.10.5"]),
+                mock.patch("mdns_server._get_my_lan_ips", return_value=["192.0.2.5"]),
                 mock.patch("socket.gethostname", return_value="proxy-self.local"),
             ):
                 self.assertEqual(mdns_server.get_my_canonical_hostname(cfg), "proxy-self")
                 q_self = _build_dns_query("proxy-self.local", qtype=1)
-                mdns_server._handle_query(db, DummySock(), q_self, ("192.168.10.99", 5353), cfg)
+                res_self = mdns_server._handle_query(db, DummySock(), q_self, ("192.0.2.99", 5353), cfg)
+                self.assertEqual(res_self, mdns_server.R_ANSWERED)
                 self.assertEqual(len(sent_packets), 2)
-                self.assertEqual(sent_packets[0][0][-4:], bytes([192, 168, 10, 5]))
+                self.assertEqual(sent_packets[0][0][-4:], bytes([192, 0, 2, 5]))
 
                 sent_packets.clear()
                 q_remote = _build_dns_query("remote-box.local", qtype=1)
-                mdns_server._handle_query(db, DummySock(), q_remote, ("192.168.10.99", 54321), cfg)
+                res_remote = mdns_server._handle_query(db, DummySock(), q_remote, ("192.0.2.99", 54321), cfg)
+                self.assertEqual(res_remote, mdns_server.R_ANSWERED)
                 self.assertEqual(len(sent_packets), 2)
-                self.assertEqual(sent_packets[0][0][-4:], bytes([192, 168, 20, 55]))
+                self.assertEqual(sent_packets[0][0][-4:], bytes([198, 51, 100, 55]))
+
+                # 未登録名・自己5353抑止・送信例外の結果コード確認
+                q_miss = _build_dns_query("unknown-host.local", qtype=1)
+                self.assertEqual(
+                    mdns_server._handle_query(db, DummySock(), q_miss, ("192.0.2.99", 54321), cfg),
+                    mdns_server.R_NOT_FOUND,
+                )
+                self.assertEqual(
+                    mdns_server._handle_query(db, DummySock(), q_self, ("192.0.2.5", 5353), cfg),
+                    mdns_server.R_SUPPRESSED,
+                )
+                fail_sock = mock.Mock()
+                fail_sock.sendto.side_effect = OSError("tx fail")
+                self.assertEqual(
+                    mdns_server._handle_query(db, fail_sock, q_self, ("192.0.2.99", 54321), cfg),
+                    mdns_server.R_SEND_FAIL,
+                )
 
     def test_resolve_all_registers_self_without_holding_db_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,17 +138,17 @@ class TestMdnsAndResolver(unittest.TestCase):
                         wconn.execute(
                             "INSERT INTO other_proxies "
                             "(node_id, ip_address, port, token, discovery_method) "
-                            "VALUES ('peer1111', '192.168.30.1', 53080, 'tok', 'token')"
+                            "VALUES ('peer1111', '203.0.113.1', 53080, 'tok', 'token')"
                         )
                     concurrent_write_ok.append(True)
 
                 t = threading.Thread(target=writer)
                 t.start()
                 t.join(timeout=2.0)
-                return {"peer-host": "192.168.10.88"}
+                return {"peer-host": "192.0.2.88"}
 
             with (
-                mock.patch("mdns_server._get_my_lan_ips", return_value=["192.168.10.2"]),
+                mock.patch("mdns_server._get_my_lan_ips", return_value=["192.0.2.2"]),
                 mock.patch("dns_resolver._batch_mdns_query", side_effect=fake_batch_query),
             ):
                 dns_resolver.resolve_all(db, cfg)
@@ -137,12 +156,12 @@ class TestMdnsAndResolver(unittest.TestCase):
             self.assertEqual(concurrent_write_ok, [True])
             with db.connection() as conn:
                 rows = dict(conn.execute("SELECT hostname, ip_address FROM self_records").fetchall())
-            self.assertEqual(rows.get("my-proxy-node"), "192.168.10.2")
-            self.assertEqual(rows.get("peer-host"), "192.168.10.88")
+            self.assertEqual(rows.get("my-proxy-node"), "192.0.2.2")
+            self.assertEqual(rows.get("peer-host"), "192.0.2.88")
 
             # 単発の未応答では設定済みホストを削除せず TTL で管理する。
             with (
-                mock.patch("mdns_server._get_my_lan_ips", return_value=["192.168.10.2"]),
+                mock.patch("mdns_server._get_my_lan_ips", return_value=["192.0.2.2"]),
                 mock.patch("dns_resolver._batch_mdns_query", return_value={}),
                 mock.patch("dns_resolver._fallback_resolve_host", return_value=(None, None)),
             ):
@@ -150,11 +169,11 @@ class TestMdnsAndResolver(unittest.TestCase):
 
             with db.connection() as conn:
                 rows_after_miss = dict(conn.execute("SELECT hostname, ip_address FROM self_records").fetchall())
-                self.assertEqual(rows_after_miss.get("peer-host"), "192.168.10.88")
+                self.assertEqual(rows_after_miss.get("peer-host"), "192.0.2.88")
                 # static_hosts から管理者が削除したホストは即時削除されること
                 conn.execute("DELETE FROM static_hosts WHERE hostname = 'peer-host'")
 
-            with mock.patch("mdns_server._get_my_lan_ips", return_value=["192.168.10.2"]):
+            with mock.patch("mdns_server._get_my_lan_ips", return_value=["192.0.2.2"]):
                 dns_resolver.resolve_all(db, cfg)
 
             with db.connection() as conn:
@@ -201,11 +220,26 @@ class TestMdnsAndResolver(unittest.TestCase):
                         expected_ans_name = b"\x09unit-node\x05local\x00"
                         self.assertEqual(pkt[len(req) : -14], expected_ans_name)
 
-                    # AAAA(28) はAレコードを誤応答しない（無応答）
+                    # AAAA(28) はAレコードを誤応答しない（無応答・R_IGNORED）
                     sent.clear()
                     req_aaaa = _build_llmnr_pkt(qname, qtype=28, tx_id=0x5678)
-                    mdns_server.handle_query_llmnr(db, DummySock(), req_aaaa, ("192.0.2.50", 57001), cfg)
+                    res_aaaa = mdns_server.handle_query_llmnr(db, DummySock(), req_aaaa, ("192.0.2.50", 57001), cfg)
+                    self.assertEqual(res_aaaa, mdns_server.R_IGNORED)
                     self.assertEqual(sent, [])
+
+                # 未登録名・送信失敗時の LLMNR 結果コード確認
+                req_miss = _build_llmnr_pkt("missing-node", qtype=1, tx_id=0x9999)
+                self.assertEqual(
+                    mdns_server.handle_query_llmnr(db, DummySock(), req_miss, ("192.0.2.50", 57002), cfg),
+                    mdns_server.R_NOT_FOUND,
+                )
+                fail_llmnr_sock = mock.Mock()
+                fail_llmnr_sock.sendto.side_effect = OSError("llmnr tx fail")
+                req_ok = _build_llmnr_pkt("unit-node", qtype=1, tx_id=0x2222)
+                self.assertEqual(
+                    mdns_server.handle_query_llmnr(db, fail_llmnr_sock, req_ok, ("192.0.2.50", 57003), cfg),
+                    mdns_server.R_SEND_FAIL,
+                )
 
                 # 異常パケット・非IN・競合通知・途中切れ・別ドメインは拒否
                 self.assertIsNone(mdns_server.parse_llmnr_query(_build_llmnr_pkt("unit-node", qclass=3), cfg))
@@ -267,6 +301,57 @@ class TestMdnsAndResolver(unittest.TestCase):
         self.assertTrue(fake_sock.closed)
         self.assertTrue(all(addr[1] == 5353 for addr in fake_sock.bind_calls))
         self.assertEqual(fake_sock.bind_calls[0], ("0.0.0.0", 5353))
+
+    def test_query_context_avoids_per_packet_config_lookup_and_updates_on_refresh(self):
+        cfg = config.SimpleConfigParser()
+        cfg.add_section("system")
+        cfg.set("system", "ttl", "90")
+        cfg.add_section("network")
+        cfg.set("network", "mdns_hostname", "cached-pico")
+
+        ctx1 = mdns_server.build_query_context(cfg, ["192.0.2.31"])
+        self.assertEqual(ctx1, ("local", "cached-pico", ("192.0.2.31",), 90))
+
+        sent = []
+
+        class DummySock:
+            def sendto(self, data, addr):
+                sent.append((data, addr))
+
+        q_mdns = _build_dns_query("cached-pico.local", qtype=1)
+        q_llmnr = struct.pack("!6H", 0x2222, 0, 1, 0, 0, 0) + b"\x0bcached-pico\x00" + struct.pack("!HH", 1, 1)
+        with (
+            mock.patch("mdns_server._get_my_lan_ips", side_effect=AssertionError("must use local_ctx")),
+            mock.patch("mdns_server.get_my_canonical_hostname", side_effect=AssertionError("must use local_ctx")),
+            mock.patch("mdns_server.get_mdns_domain", side_effect=AssertionError("must use local_ctx")),
+        ):
+            r1 = mdns_server._handle_query(None, DummySock(), q_mdns, ("192.0.2.80", 54000), cfg, local_ctx=ctx1)
+            self.assertEqual(r1, mdns_server.R_ANSWERED)
+            self.assertEqual(sent[0][0][-4:], bytes([192, 0, 2, 31]))
+            sent.clear()
+            r2 = mdns_server.handle_query_llmnr(None, DummySock(), q_llmnr, ("192.0.2.80", 54001), cfg, local_ctx=ctx1)
+            self.assertEqual(r2, mdns_server.R_ANSWERED)
+            self.assertEqual(sent[0][0][-4:], bytes([192, 0, 2, 31]))
+
+        # 点検時の IP 更新を反映した新コンテキストでは直ちに新 IP で応答すること
+        ctx2 = mdns_server.build_query_context(cfg, ["192.0.2.32"])
+        sent.clear()
+        r3 = mdns_server._handle_query(None, DummySock(), q_mdns, ("192.0.2.80", 54000), cfg, local_ctx=ctx2)
+        self.assertEqual(r3, mdns_server.R_ANSWERED)
+        self.assertEqual(sent[0][0][-4:], bytes([192, 0, 2, 32]))
+
+        # mDNS 一括照会送信中に2件ごと + 末尾で tick_cb が呼ばれ UDP 受信待ち行列の飽和を防ぐこと
+        ticks = []
+        tx_sock = DummySock()
+        sent.clear()
+        dns_resolver._send_queries_for_targets(
+            tx_sock,
+            [f"target-{i}.local" for i in range(6)],
+            qclass=0x0001,
+            tick_cb=lambda: ticks.append(len(sent)),
+        )
+        self.assertEqual(len(sent), 6)
+        self.assertEqual(ticks, [2, 4, 6])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,13 @@
+import binascii
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import sys
 import threading
+
+try:
+    import hashlib as _hl
+except ImportError:
+    import uhashlib as _hl
 
 from config import get_cfg_non_empty, get_env, get_int_cfg, is_valid_lan_ipv4, normalize_hostname
 from logger_config import logger
@@ -14,6 +20,7 @@ except ImportError:
 
 MAX_BODY_BYTES = 262144
 MAX_RECORDS_PER_REQUEST = 500
+_HMAC_PAD_CACHE = (None, None, None)
 
 
 def _const_time_eq(a_str, b_str):
@@ -30,27 +37,26 @@ def _const_time_eq(a_str, b_str):
 
 
 def _hmac_sha256_hex(key_bytes, msg_bytes):
-    try:
-        import hashlib
-        import hmac as _std_hmac
-
-        return _std_hmac.new(key_bytes, msg_bytes, hashlib.sha256).hexdigest()
-    except ImportError:
+    global _HMAC_PAD_CACHE
+    if sys.platform != "rp2":
         try:
-            import hashlib as _hl
-        except ImportError:
-            import uhashlib as _hl
-        import binascii
+            import hmac as _std_hmac
 
-        block_size = 64
-        if len(key_bytes) > block_size:
-            key_bytes = _hl.sha256(key_bytes).digest()
-        key_padded = key_bytes + b"\x00" * (block_size - len(key_bytes))
-        o_key_pad = bytes((b ^ 0x5C) for b in key_padded)
-        i_key_pad = bytes((b ^ 0x36) for b in key_padded)
-        inner = _hl.sha256(i_key_pad + msg_bytes).digest()
-        outer = _hl.sha256(o_key_pad + inner).digest()
-        return binascii.hexlify(outer).decode("utf-8")
+            if _std_hmac is not None:
+                return _std_hmac.new(key_bytes, msg_bytes, _hl.sha256).hexdigest()
+        except ImportError:
+            pass
+
+    cached_key, i_key_pad, o_key_pad = _HMAC_PAD_CACHE
+    if cached_key != key_bytes:
+        raw_key = _hl.sha256(key_bytes).digest() if len(key_bytes) > 64 else key_bytes
+        key_padded = raw_key + b"\x00" * (64 - len(raw_key))
+        o_key_pad = bytes(b ^ 0x5C for b in key_padded)
+        i_key_pad = bytes(b ^ 0x36 for b in key_padded)
+        _HMAC_PAD_CACHE = (key_bytes, i_key_pad, o_key_pad)
+    inner = _hl.sha256(i_key_pad + msg_bytes).digest()
+    outer = _hl.sha256(o_key_pad + inner).digest()
+    return binascii.hexlify(outer).decode("utf-8")
 
 
 def _clean_node_id(raw_id):
@@ -170,10 +176,13 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
             self.send_error(404, "Not Found")
             return
 
+        udp_tick = getattr(self.server, "udp_tick", None) if sys.platform == "rp2" else None
         if get_env("MDNS_ALLOW_UNAUTH_GET") != "1":
             ok, _token, _node_id = self._check_auth()
             if not ok:
                 return
+        if udp_tick is not None:
+            udp_tick()
 
         try:
             with self.server.db.connection() as conn:
@@ -189,6 +198,8 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
                     }
                     for row in cursor.fetchall()
                 ]
+            if udp_tick is not None:
+                udp_tick()
             self._send_json(200, records)
         except Exception as e:
             logger.error(f"[API Server] GET /api/merged-records error from {self.client_address[0]}: {e}")
@@ -242,6 +253,9 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
                 data = json.load(self.rfile)
                 self.rfile.close()
                 self.rfile = None
+                udp_tick = getattr(self.server, "udp_tick", None)
+                if udp_tick is not None:
+                    udp_tick()
             else:
                 body = self.rfile.read(content_length)
                 if len(body) != content_length:
@@ -315,6 +329,8 @@ class mDNSProxyAPIHandler(BaseHTTPRequestHandler):
             if udp_tick is not None:
                 udp_tick()
             scheduler._merge_records(self.server.db, self.server.sys_config, udp_tick=udp_tick)
+            if udp_tick is not None:
+                udp_tick()
             self._send_json(201, {"status": "success"})
         except Exception as e:
             logger.error(f"[API Server] DB error in /api/other-records from {self.client_address[0]}: {e}")
