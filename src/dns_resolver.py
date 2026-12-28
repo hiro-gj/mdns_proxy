@@ -82,9 +82,9 @@ def _batch_mdns_query(base_hostnames, ignore_ips, sys_config=None, timeout_sec=2
         return found
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(0.15)
+    sock.settimeout(0.015 if sys.platform == "rp2" else 0.15)
     try:
-        sock.bind(("", 0))
+        sock.bind(("0.0.0.0" if sys.platform == "rp2" else "", 0))
         try:
             lan_ips = mdns_server._get_my_lan_ips(sys_config)
             if lan_ips:
@@ -162,9 +162,9 @@ def _batch_mdns_query(base_hostnames, ignore_ips, sys_config=None, timeout_sec=2
         sock.close()
     return found
 
-            
+
 def _fallback_resolve_host(norm_host, ignore_ips, sys_config=None, my_subnets=None, other_synced_ips=None):
-    """検証済みホスト名に対する OSリゾルバ / ping 短時間フォールバック（キャッシュ再解決ループ・引数インジェクション対策済）"""
+    """検証済みの名前だけを OS リゾルバ / ping で短時間再照会する。"""
     if sys.platform == "rp2" or not norm_host or norm_host.startswith("-"):
         return None, None
 
@@ -291,17 +291,18 @@ def resolve_all(db, sys_config, tick_cb=None):
         for host_key, (ip, method) in resolved_map.items():
             if host_key in existing:
                 cursor.execute(
-                    "UPDATE self_records SET ip_address=?, ttl=?, resolution_method=?, updated_at=CURRENT_TIMESTAMP WHERE hostname=?",
+                    "UPDATE self_records SET ip_address=?, ttl=?, resolution_method=?, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE hostname=?",
                     (ip, ttl, method, host_key),
                 )
             else:
                 cursor.execute(
-                    "INSERT INTO self_records (hostname, ip_address, record_type, ttl, resolution_method) VALUES (?, ?, 'A', ?, ?)",
+                    "INSERT INTO self_records (hostname, ip_address, record_type, ttl, resolution_method) "
+                    "VALUES (?, ?, 'A', ?, ?)",
                     (host_key, ip, ttl, method),
                 )
 
-        # static_hosts から削除されたホストのみ即時削除し、単発のUDP未応答ホストはTTL減算(_cleanup_records)に委ねてフラッピングを防ぐ
+        # 設定から削除されたホストのみ即時削除。単発の未応答は TTL で失効させる。
         for removed_host in existing - configured_hosts:
             cursor.execute("DELETE FROM self_records WHERE hostname = ?", (removed_host,))
         conn.commit()
-

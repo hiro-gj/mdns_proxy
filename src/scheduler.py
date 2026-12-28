@@ -13,11 +13,30 @@ import mdns_server
 
 _NODE_ID_CACHE = None
 _LAST_HOSTS_MTIME = None
+STATIC_HOSTS_RESYNC_CYCLES = 20
+_STATIC_HOSTS_SYNC_STATE = {}
 
 
 def reset_node_id_cache():
     global _NODE_ID_CACHE
     _NODE_ID_CACHE = None
+    _STATIC_HOSTS_SYNC_STATE.clear()
+
+
+def should_sync_static_hosts(endpoint_key, hosts_sig, resync_cycles=STATIC_HOSTS_RESYNC_CYCLES):
+    """POST /api/static-hosts を初回・内容変更時・一定周期到達時のみ送信対象とする"""
+    if not hosts_sig:
+        return False
+    state = _STATIC_HOSTS_SYNC_STATE.get(endpoint_key)
+    if state is None:
+        return True
+    prev_sig, elapsed_cycles = state
+    if prev_sig != hosts_sig:
+        return True
+    if elapsed_cycles + 1 >= max(1, int(resync_cycles)):
+        return True
+    _STATIC_HOSTS_SYNC_STATE[endpoint_key] = (prev_sig, elapsed_cycles + 1)
+    return False
 
 
 def _get_node_id(sys_config):
@@ -95,8 +114,9 @@ def _sync_ini_if_changed(db, sys_config):
         logger.error(f"[Scheduler] Failed to sync static_hosts from INI: {ex_sync}")
 
 
-def run_cycle(db, sys_config, tick_cb=None):
+def run_cycle(db, sys_config, tick_cb=None, ttl_elapsed=None, udp_tick=None):
     """1サイクル分の定期タスクを実行する（CPython / Pico W / --once 共通。tick_cbでシングルコア協調応答を維持）"""
+
     def _yield_tick():
         if tick_cb is not None:
             try:
@@ -104,20 +124,23 @@ def run_cycle(db, sys_config, tick_cb=None):
             except Exception:
                 pass
 
-    interval = get_int_cfg(sys_config, "system", "interval", env_key="MDNS_INTERVAL", fallback=30, min_val=5, max_val=3600)
+    interval = get_int_cfg(
+        sys_config, "system", "interval", env_key="MDNS_INTERVAL", fallback=30, min_val=5, max_val=3600
+    )
+    cleanup_elapsed = interval if ttl_elapsed is None else ttl_elapsed
     _sync_ini_if_changed(db, sys_config)
     _yield_tick()
     _sync_fixed_proxies(db, sys_config)
     _yield_tick()
-    _cleanup_records(db, interval)
+    _cleanup_records(db, cleanup_elapsed)
     _yield_tick()
     dns_resolver.resolve_all(db, sys_config, tick_cb=tick_cb)
     _yield_tick()
-    _pull_from_others(db, sys_config, tick_cb=tick_cb)
+    _pull_from_others(db, sys_config, tick_cb=tick_cb, udp_tick=udp_tick)
     _yield_tick()
     _sync_to_others(db, sys_config, tick_cb=tick_cb)
     _yield_tick()
-    _merge_records(db, sys_config)
+    _merge_records(db, sys_config, udp_tick=udp_tick)
     _yield_tick()
     return interval
 
@@ -130,7 +153,9 @@ def loop_task(db, sys_config):
         logger.error(f"[Scheduler] Failed to sync fixed proxies at startup: {e}")
 
     while True:
-        interval = get_int_cfg(sys_config, "system", "interval", env_key="MDNS_INTERVAL", fallback=30, min_val=5, max_val=3600)
+        interval = get_int_cfg(
+            sys_config, "system", "interval", env_key="MDNS_INTERVAL", fallback=30, min_val=5, max_val=3600
+        )
         start_ts = time.time()
         try:
             logger.info("[Scheduler] Running periodic tasks...")
@@ -145,7 +170,9 @@ def _sync_fixed_proxies(db, sys_config):
     """設定ファイル上の external_proxies と DB 上の fixed プロキシを過不足なく同期する"""
     my_node_id = _get_node_id(sys_config)
     my_ips = set(mdns_server._get_my_lan_ips(sys_config)) | {"127.0.0.1", "127.0.1.1"}
-    raw_list = get_cfg_non_empty(sys_config, "network", "external_proxies", env_key="MDNS_EXTERNAL_PROXIES", fallback="")
+    raw_list = get_cfg_non_empty(
+        sys_config, "network", "external_proxies", env_key="MDNS_EXTERNAL_PROXIES", fallback=""
+    )
 
     configured_endpoints = set()
     for item in raw_list.split(","):
@@ -186,7 +213,8 @@ def _sync_fixed_proxies(db, sys_config):
                 cursor.execute("UPDATE other_proxies SET is_active = 1 WHERE proxy_id = ?", (row[0],))
             else:
                 cursor.execute(
-                    "INSERT INTO other_proxies (ip_address, port, token, discovery_method, is_active) VALUES (?, ?, ?, 'fixed', 1)",
+                    "INSERT INTO other_proxies (ip_address, port, token, discovery_method, is_active) "
+                    "VALUES (?, ?, ?, 'fixed', 1)",
                     (ip, port, "pending_handshake"),
                 )
         conn.commit()
@@ -214,15 +242,33 @@ def normalize_synced_ttl(record, default_ttl=120):
     return min(raw_ttl, default_ttl)
 
 
-def _http_post_json(url, payload_bytes, headers, is_pico):
-    if is_pico:
+def replacement_allowed(status, body_complete, records, rows_valid, max_records):
+    return (
+        status == 200
+        and body_complete is True
+        and isinstance(records, list)
+        and len(records) <= max_records
+        and rows_valid is True
+    )
+
+
+def _http_post_json(url, payload_bytes, headers, is_pico, tick_cb=None):
+    if sys.platform == "rp2":
+        import api_server
+        import pico_http
+
+        result = pico_http.exchange(url, headers, payload_bytes, api_server.MAX_BODY_BYTES, tick_cb)
+        if not isinstance(result, dict) or result.get("status") != "success":
+            raise ValueError("Unconfirmed sync write")
+    elif is_pico:
         import urequests
 
         res = None
         try:
             res = urequests.post(url, data=payload_bytes, headers=headers, timeout=5)
-            if getattr(res, "status_code", 200) >= 400:
-                raise RuntimeError(f"HTTP {res.status_code}")
+            status_code = getattr(res, "status_code", None)
+            if not isinstance(status_code, int) or status_code < 200 or status_code >= 300:
+                raise RuntimeError(f"HTTP {status_code}")
         finally:
             if res:
                 res.close()
@@ -233,8 +279,10 @@ def _http_post_json(url, payload_bytes, headers, is_pico):
         for k, v in headers.items():
             req.add_header(k, v)
         req.add_header("Content-Length", str(len(payload_bytes)))
-        with urllib.request.urlopen(req, timeout=5):
-            pass
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            status_code = getattr(resp, "status", 200)
+            if status_code < 200 or status_code >= 300:
+                raise RuntimeError(f"HTTP {status_code}")
 
 
 def _sync_to_others(db, sys_config, tick_cb=None):
@@ -244,13 +292,14 @@ def _sync_to_others(db, sys_config, tick_cb=None):
     my_port = get_int_cfg(sys_config, "system", "port", env_key="MDNS_PORT", fallback=53080, min_val=1, max_val=65535)
     my_ips = set(mdns_server._get_my_lan_ips(sys_config)) | {"127.0.0.1", "127.0.1.1"}
 
-    is_pico = False
-    try:
-        import urequests as _ur  # noqa: F401
+    is_pico = sys.platform == "rp2"
+    if not is_pico:
+        try:
+            import urequests as _ur  # noqa: F401
 
-        is_pico = True
-    except ImportError:
-        pass
+            is_pico = True
+        except ImportError:
+            pass
 
     with db.connection() as conn:
         cursor = conn.cursor()
@@ -266,11 +315,11 @@ def _sync_to_others(db, sys_config, tick_cb=None):
 
         cursor.execute("SELECT proxy_id, node_id, ip_address, port, is_active FROM other_proxies")
         all_proxies = cursor.fetchall()
-        valid_proxy_ids = {
-            pid for pid, nid, _ip, _pt, _act in all_proxies if nid is None or nid != my_node_id
-        }
+        valid_proxy_ids = {pid for pid, nid, _ip, _pt, _act in all_proxies if nid is None or nid != my_node_id}
 
-        cursor.execute("SELECT source_proxy_id, hostname, ip_address, record_type, ttl FROM other_records WHERE ttl > 0")
+        cursor.execute(
+            "SELECT source_proxy_id, hostname, ip_address, record_type, ttl FROM other_records WHERE ttl > 0"
+        )
         for spid, host, ip, rtype, ttl_val in cursor.fetchall():
             if spid in valid_proxy_ids and is_valid_lan_ipv4(ip) and (host, ip) not in seen_keys:
                 records.append(
@@ -302,7 +351,8 @@ def _sync_to_others(db, sys_config, tick_cb=None):
     }
 
     data_records = json.dumps({"records": records}).encode("utf-8") if records else None
-    data_hosts = json.dumps({"hosts": static_hosts}).encode("utf-8") if static_hosts else None
+    hosts_sig = tuple(sorted(h["hostname"] for h in static_hosts)) if static_hosts else ()
+    data_hosts = None
 
     for dest_node_id, proxy_ip, port in proxies:
         if dest_node_id == my_node_id:
@@ -322,7 +372,7 @@ def _sync_to_others(db, sys_config, tick_cb=None):
         if data_records:
             url = f"http://{actual_ip}:{actual_port}/api/other-records"
             try:
-                _http_post_json(url, data_records, headers, is_pico)
+                _http_post_json(url, data_records, headers, is_pico, tick_cb)
             except Exception as e:
                 logger.error(f"[_sync_to_others] Failed to sync records with {actual_ip}:{actual_port}: {e}")
             if tick_cb is not None:
@@ -331,10 +381,14 @@ def _sync_to_others(db, sys_config, tick_cb=None):
                 except Exception:
                     pass
 
-        if data_hosts:
+        endpoint_key = (actual_ip, actual_port)
+        if hosts_sig and should_sync_static_hosts(endpoint_key, hosts_sig):
+            if data_hosts is None:
+                data_hosts = json.dumps({"hosts": static_hosts}).encode("utf-8")
             url = f"http://{actual_ip}:{actual_port}/api/static-hosts"
             try:
-                _http_post_json(url, data_hosts, headers, is_pico)
+                _http_post_json(url, data_hosts, headers, is_pico, tick_cb)
+                _STATIC_HOSTS_SYNC_STATE[endpoint_key] = (hosts_sig, 0)
             except Exception as e:
                 logger.error(f"[_sync_to_others] Failed to sync static_hosts with {actual_ip}:{actual_port}: {e}")
             if tick_cb is not None:
@@ -413,95 +467,84 @@ def is_in_my_subnet(target_ip, my_ips_with_masks):
     return False
 
 
-def _merge_records(db, sys_config=None):
+def _merge_records(db, sys_config=None, udp_tick=None):
     my_ips_with_masks = _get_my_ips_with_masks(sys_config)
 
     with db.connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT hostname, ip_address, record_type, ttl, resolution_method, updated_at, record_id FROM self_records WHERE ttl > 0"
+            "SELECT hostname, ip_address, record_type, ttl, resolution_method, updated_at, record_id "
+            "FROM self_records WHERE ttl > 0"
         )
         self_rows = cursor.fetchall()
+        if udp_tick is not None:
+            udp_tick()
 
         cursor.execute(
             "SELECT hostname, ip_address, record_type, ttl, received_at, record_id FROM other_records WHERE ttl > 0"
         )
         other_rows = cursor.fetchall()
+        if udp_tick is not None:
+            udp_tick()
 
-        candidates = []
-        for hostname, ip, record_type, ttl, resolution_method, updated_at, record_id in self_rows:
+        # 1ホストにつき最優先の1件だけを保持。同順位は登録日時、ID の降順で選ぶ。
+        best = {}
+
+        def consider(host, ip, rtype, ttl, local, record_id, timestamp, priority):
+            key = (-priority, timestamp or "", record_id or 0)
+            previous = best.get(host)
+            if previous is None or key > previous[0]:
+                best[host] = (key, (host, ip, rtype, ttl, "self" if local else "other", record_id or 0))
+
+        for index, row in enumerate(self_rows):
+            if udp_tick is not None and index % 4 == 3:
+                udp_tick()
+            hostname, ip, record_type, ttl, resolution_method, updated_at, record_id = row
             if not is_valid_lan_ipv4(ip):
                 continue
             norm_host = normalize_hostname(hostname, sys_config) or hostname
             is_self = resolution_method in ("static", "self_ip") or is_in_my_subnet(ip, my_ips_with_masks)
-            source_type = "self" if is_self else "other"
             if resolution_method == "static":
                 priority = 1
             elif is_self:
                 priority = 2
             else:
                 priority = 3
-            candidates.append(
-                {
-                    "hostname": norm_host,
-                    "ip_address": ip,
-                    "record_type": record_type,
-                    "ttl": ttl,
-                    "source_type": source_type,
-                    "source_record_id": record_id or 0,
-                    "registered_at": updated_at or "",
-                    "priority": priority,
-                }
-            )
+            consider(norm_host, ip, record_type, ttl, is_self, record_id, updated_at, priority)
+        del self_rows
 
-        for hostname, ip, record_type, ttl, received_at, record_id in other_rows:
+        for index, row in enumerate(other_rows):
+            if udp_tick is not None and index % 4 == 3:
+                udp_tick()
+            hostname, ip, record_type, ttl, received_at, record_id = row
             if not is_valid_lan_ipv4(ip):
                 continue
             norm_host = normalize_hostname(hostname, sys_config) or hostname
-            # PR #29 サブネット認識マージ仕様: 同一サブネット内のIPは 'self'、別サブネットは 'other' と判定（優先度は自ノード直接解決 priority=2 を優先するため 3 とする）
+            # #29: 同一サブネットなら self と表示するが、直接解決より低い優先度を維持。
             is_self = is_in_my_subnet(ip, my_ips_with_masks)
-            candidates.append(
-                {
-                    "hostname": norm_host,
-                    "ip_address": ip,
-                    "record_type": record_type,
-                    "ttl": ttl,
-                    "source_type": "self" if is_self else "other",
-                    "source_record_id": record_id or 0,
-                    "registered_at": received_at or "",
-                    "priority": 3,
-                }
-            )
+            consider(norm_host, ip, record_type, ttl, is_self, record_id, received_at, 3)
+        del other_rows
 
-        by_host = {}
-        for c in candidates:
-            by_host.setdefault(c["hostname"], []).append(c)
-
-        merged = []
-        for _host, items in by_host.items():
-            # priority ASC -> registered_at DESC -> source_record_id DESC
-            items.sort(key=lambda x: (x["priority"]), reverse=False)
-            best_prio = items[0]["priority"]
-            same_prio = [x for x in items if x["priority"] == best_prio]
-            same_prio.sort(key=lambda x: (x["registered_at"], x["source_record_id"]), reverse=True)
-            merged.append(same_prio[0])
-
+        if udp_tick is not None:
+            udp_tick()
         cursor.execute("DELETE FROM merged_records")
-        for m in merged:
-            cursor.execute(
-                "INSERT INTO merged_records (hostname, ip_address, record_type, ttl, source_type, source_record_id) VALUES (?, ?, ?, ?, ?, ?)",
-                (m["hostname"], m["ip_address"], m["record_type"], m["ttl"], m["source_type"], m["source_record_id"]),
-            )
+        cursor.executemany(
+            "INSERT INTO merged_records (hostname, ip_address, record_type, ttl, source_type, source_record_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (row for _, row in best.values()),
+        )
         conn.commit()
 
 
 # 旧 _merge_records は上段の統合実装へ移行済み
 
 
-def _pull_from_others(db, sys_config, tick_cb=None):
+def _pull_from_others(db, sys_config, tick_cb=None, udp_tick=None):
     import api_server
 
-    raw_list = get_cfg_non_empty(sys_config, "network", "external_proxies", env_key="MDNS_EXTERNAL_PROXIES", fallback="")
+    raw_list = get_cfg_non_empty(
+        sys_config, "network", "external_proxies", env_key="MDNS_EXTERNAL_PROXIES", fallback=""
+    )
     if not raw_list:
         return
 
@@ -517,13 +560,14 @@ def _pull_from_others(db, sys_config, tick_cb=None):
         "X-Sender-Port": str(my_port),
     }
 
-    is_pico = False
-    try:
-        import urequests as _ur
+    is_pico = sys.platform == "rp2"
+    if not is_pico:
+        try:
+            import urequests as _ur
 
-        is_pico = True
-    except ImportError:
-        import urllib.request
+            is_pico = True
+        except ImportError:
+            import urllib.request
 
     for proxy in raw_list.split(","):
         proxy = proxy.strip()
@@ -543,31 +587,94 @@ def _pull_from_others(db, sys_config, tick_cb=None):
 
         url = f"http://{ip}:{port}/api/merged-records"
         try:
-            records = []
-            if is_pico:
-                import gc
+            records = None
+            status_code = None
+            body_complete = False
+            if sys.platform == "rp2":
+                import pico_http
 
-                gc.collect()
+                records = pico_http.exchange(url, headers, None, api_server.MAX_BODY_BYTES, tick_cb)
+                status_code = 200
+                body_complete = True
+            elif is_pico:
                 res = None
                 try:
                     res = _ur.get(url, headers=headers, timeout=5)
-                    if res.status_code == 200:
-                        text_data = res.text
-                        records = json.loads(text_data)
-                        del text_data
+                    status_code = getattr(res, "status_code", None)
+                    if status_code == 200:
+                        res_headers = getattr(res, "headers", None) or {}
+                        raw_cl = None
+                        if isinstance(res_headers, dict):
+                            for hk, hv in res_headers.items():
+                                if str(hk).lower() == "content-length":
+                                    raw_cl = hv
+                                    break
+                        cl_val = None
+                        size_ok = True
+                        if raw_cl is not None:
+                            try:
+                                cl_val = int(raw_cl)
+                                if cl_val < 0 or cl_val > api_server.MAX_BODY_BYTES:
+                                    size_ok = False
+                            except (TypeError, ValueError):
+                                size_ok = False
+
+                        if size_ok:
+                            raw_stream = getattr(res, "raw", None)
+                            if raw_stream is not None and hasattr(raw_stream, "read"):
+                                # MicroPython の socket.read(n) は引数長の一括確保を行うため小チャンクで段階読取する
+                                chunks = []
+                                total_bytes = 0
+                                oversized = False
+                                truncated = False
+                                if cl_val is not None:
+                                    remaining = cl_val
+                                    while remaining > 0:
+                                        chunk = raw_stream.read(min(1024, remaining))
+                                        if not chunk:
+                                            truncated = True
+                                            break
+                                        chunks.append(chunk)
+                                        total_bytes += len(chunk)
+                                        remaining -= len(chunk)
+                                else:
+                                    while True:
+                                        chunk = raw_stream.read(1024)
+                                        if not chunk:
+                                            break
+                                        total_bytes += len(chunk)
+                                        if total_bytes > api_server.MAX_BODY_BYTES:
+                                            oversized = True
+                                            break
+                                        chunks.append(chunk)
+                                if not oversized and not truncated:
+                                    raw_body = b"".join(chunks)
+                                    del chunks
+                                    records = json.loads(raw_body.decode("utf-8"))
+                                    del raw_body
+                                    body_complete = True
+                                else:
+                                    del chunks
+                            else:
+                                text_data = res.text
+                                if isinstance(text_data, str) and len(text_data) <= api_server.MAX_BODY_BYTES:
+                                    records = json.loads(text_data)
+                                    body_complete = True
+                                del text_data
                 finally:
                     if res:
                         res.close()
-                    gc.collect()
             else:
                 req = urllib.request.Request(url, method="GET")
                 for hk, hv in headers.items():
                     req.add_header(hk, hv)
                 with urllib.request.urlopen(req, timeout=5) as response:
-                    if getattr(response, "status", 200) == 200:
+                    status_code = getattr(response, "status", None)
+                    if status_code == 200:
                         raw_body = response.read(api_server.MAX_BODY_BYTES + 1)
                         if len(raw_body) <= api_server.MAX_BODY_BYTES:
                             records = json.loads(raw_body.decode("utf-8"))
+                            body_complete = True
 
             if tick_cb is not None:
                 try:
@@ -575,17 +682,35 @@ def _pull_from_others(db, sys_config, tick_cb=None):
                 except Exception:
                     pass
 
-            if not isinstance(records, list):
+            if (
+                status_code != 200
+                or not body_complete
+                or not isinstance(records, list)
+                or len(records) > api_server.MAX_RECORDS_PER_REQUEST
+            ):
+                logger.warning(
+                    f"[_pull_from_others] Rejected response from {ip}:{port} "
+                    f"(status={status_code}, complete={body_complete})"
+                )
                 continue
 
+            # 不正要素が1件でも混入した応答は部分反映せず全体拒否（fail-closed）とし、既存レコードを保護する
             validated = []
-            for r in records[: api_server.MAX_RECORDS_PER_REQUEST]:
+            rows_valid = True
+            invalid_reason = None
+            for index, r in enumerate(records):
+                if udp_tick is not None and index % 4 == 3:
+                    udp_tick()
                 if not isinstance(r, dict):
-                    continue
+                    rows_valid = False
+                    invalid_reason = "non-object row"
+                    break
                 nh = normalize_hostname(r.get("hostname"), sys_config)
                 rip = r.get("ip_address")
                 if not nh or not is_valid_lan_ipv4(rip):
-                    continue
+                    rows_valid = False
+                    invalid_reason = "invalid hostname or ip"
+                    break
                 cip = rip.strip()
                 if nh == my_host or cip in my_ips:
                     continue
@@ -595,6 +720,16 @@ def _pull_from_others(db, sys_config, tick_cb=None):
                 tv = normalize_synced_ttl(r, default_ttl=default_ttl)
                 validated.append((nh, cip, rt, tv))
 
+            if not replacement_allowed(
+                status_code, body_complete, records, rows_valid, api_server.MAX_RECORDS_PER_REQUEST
+            ):
+                logger.warning(
+                    f"[_pull_from_others] Invalid record payload ({invalid_reason}); keeping existing records"
+                )
+                continue
+
+            if udp_tick is not None:
+                udp_tick()
             with db.connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT proxy_id FROM other_proxies WHERE ip_address = ? AND port = ?", (ip, port))
@@ -607,17 +742,18 @@ def _pull_from_others(db, sys_config, tick_cb=None):
                     )
                 else:
                     cursor.execute(
-                        "INSERT INTO other_proxies (ip_address, port, token, discovery_method, is_active) VALUES (?, ?, ?, 'fixed', 1)",
+                        "INSERT INTO other_proxies (ip_address, port, token, discovery_method, is_active) "
+                        "VALUES (?, ?, ?, 'fixed', 1)",
                         (ip, port, "pending_handshake"),
                     )
                     proxy_id = cursor.lastrowid
 
                 cursor.execute("DELETE FROM other_records WHERE source_proxy_id = ?", (proxy_id,))
-                for nh, cip, rt, tv in validated:
-                    cursor.execute(
-                        "INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl) VALUES (?, ?, ?, ?, ?)",
-                        (proxy_id, nh, cip, rt, tv),
-                    )
+                cursor.executemany(
+                    "INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    ((proxy_id, nh, cip, rt, tv) for nh, cip, rt, tv in validated),
+                )
                 conn.commit()
                 logger.info(f"[_pull_from_others] Pulled {len(validated)} records from {ip}:{port}")
         except Exception as e:
@@ -625,13 +761,19 @@ def _pull_from_others(db, sys_config, tick_cb=None):
 
 
 def _cleanup_records(db, interval):
+    try:
+        dec_val = int(interval)
+    except (TypeError, ValueError):
+        return
+    if dec_val <= 0:
+        return
     with db.connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("UPDATE self_records SET ttl = ttl - ?", (interval,))
+        cursor.execute("UPDATE self_records SET ttl = ttl - ?", (dec_val,))
         cursor.execute("DELETE FROM self_records WHERE ttl <= 0")
         deleted_self = cursor.rowcount
 
-        cursor.execute("UPDATE other_records SET ttl = ttl - ?", (interval,))
+        cursor.execute("UPDATE other_records SET ttl = ttl - ?", (dec_val,))
         cursor.execute("DELETE FROM other_records WHERE ttl <= 0")
         deleted_other = cursor.rowcount
         conn.commit()
@@ -639,4 +781,3 @@ def _cleanup_records(db, interval):
         total_deleted = deleted_self + deleted_other
         if total_deleted > 0:
             logger.info(f"[Scheduler] Removed {total_deleted} expired records during cleanup")
-

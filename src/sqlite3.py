@@ -96,73 +96,404 @@ else:
                     row_map[col] = tok
         return row_map
 
+    def _is_not_found_error(exc):
+        return isinstance(exc, OSError) and getattr(exc, "errno", None) == 2
+
     def atomic_save_json(json_path, tables_dict):
         tmp_path = json_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(tables_dict, f)
+        bak_path = json_path + ".bak"
         try:
-            os.replace(tmp_path, json_path)
-        except AttributeError:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(tables_dict, f)
+                if hasattr(f, "flush"):
+                    f.flush()
             try:
-                os.remove(json_path)
+                os.replace(tmp_path, json_path)
+            except AttributeError:
+                # os.replace 未提供FS向け: 旧版を先に削除せず .bak 退避し、置換失敗時は旧版を復元する
+                has_orig = False
+                try:
+                    os.stat(json_path)
+                    has_orig = True
+                except OSError as st_err:
+                    if not _is_not_found_error(st_err):
+                        raise
+                if has_orig:
+                    try:
+                        os.remove(bak_path)
+                    except OSError as rm_err:
+                        if not _is_not_found_error(rm_err):
+                            raise
+                    os.rename(json_path, bak_path)
+                try:
+                    os.rename(tmp_path, json_path)
+                except Exception:
+                    if has_orig:
+                        try:
+                            os.rename(bak_path, json_path)
+                        except Exception:
+                            pass
+                    raise
+        except Exception:
+            try:
+                os.remove(tmp_path)
             except Exception:
                 pass
-            os.rename(tmp_path, json_path)
+            raise
+
+    VOLATILE_TABLES = ("self_records", "other_records", "merged_records", "other_proxies")
+
+    _STATS = {
+        "loads": 0,
+        "saves": 0,
+        "save_failures": 0,
+        "last_save_ms": 0,
+        "max_save_ms": 0,
+        "db_oom": 0,
+    }
+    _STORES = {}
+
+    def _mono_ms():
+        if hasattr(time, "ticks_ms"):
+            return time.ticks_ms()
+        return int(time.monotonic() * 1000)
+
+    def _diff_ms(start_ms):
+        if hasattr(time, "ticks_diff"):
+            return time.ticks_diff(time.ticks_ms(), start_ms)
+        return int(time.monotonic() * 1000) - start_ms
+
+    def consume_stats():
+        snap = dict(_STATS)
+        for k in _STATS:
+            _STATS[k] = 0
+        return snap
+
+    def reset_connections(database=None):
+        if database is None:
+            _STORES.clear()
+            return
+        _STORES.pop(database.replace(".sqlite3", ".json"), None)
+
+    def commit_if_dirty(conn, persist):
+        if not conn.persist_dirty:
+            return False
+        payload = conn._build_persistent_payload()
+        t0 = _mono_ms()
+        try:
+            persist(conn.db_path.replace(".sqlite3", ".json"), payload)
+        except Exception as exc:
+            _STATS["save_failures"] += 1
+            if isinstance(exc, MemoryError) or (isinstance(exc, OSError) and getattr(exc, "errno", None) == 12):
+                _STATS["db_oom"] += 1
+            raise
+        dt = _diff_ms(t0)
+        _STATS["saves"] += 1
+        _STATS["last_save_ms"] = dt
+        if dt > _STATS["max_save_ms"]:
+            _STATS["max_save_ms"] = dt
+        conn.persist_dirty = False
+        return True
+
+    def _read_json_file(path):
+        _STATS["loads"] += 1
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise DatabaseError("JSON DB root must be an object")
+        return data
+
+    def _filter_persistent_tables(raw_tables):
+        return {k: v for k, v in raw_tables.items() if k not in VOLATILE_TABLES and isinstance(v, list)}
+
+    class _StagedTablesView:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def _merged_keys(self):
+            self._conn._check_open()
+            keys = set(self._conn._store.tables.keys())
+            keys.update(self._conn._staged.keys())
+            return keys
+
+        def __contains__(self, key):
+            self._conn._check_open()
+            return key in self._conn._staged or key in self._conn._store.tables
+
+        def __getitem__(self, key):
+            self._conn._check_open()
+            if key in self._conn._staged:
+                return self._conn._staged[key]
+            return self._conn._store.tables[key]
+
+        def __setitem__(self, key, value):
+            self._conn._check_open()
+            self._conn._staged[key] = value
+            self._conn._mark_table_dirty(key)
+
+        def get(self, key, default=None):
+            self._conn._check_open()
+            if key in self._conn._staged:
+                return self._conn._staged[key]
+            return self._conn._store.tables.get(key, default)
+
+        def setdefault(self, key, default=None):
+            self._conn._check_open()
+            if key in self._conn._staged:
+                return self._conn._staged[key]
+            if key in self._conn._store.tables:
+                return self._conn._stage_table_copy(key)
+            val = [] if default is None else default
+            self._conn._staged[key] = val
+            self._conn._mark_table_dirty(key)
+            return val
+
+        def keys(self):
+            return self._merged_keys()
+
+        def items(self):
+            return [(k, self[k]) for k in self._merged_keys()]
+
+        def values(self):
+            return [self[k] for k in self._merged_keys()]
+
+        def __iter__(self):
+            return iter(self._merged_keys())
+
+        def __len__(self):
+            return len(self._merged_keys())
+
+    class _ResidentStore:
+        def __init__(self, database):
+            self.database = database
+            self.json_path = database.replace(".sqlite3", ".json")
+            self.tables = {}
+            self.loaded = False
+            self.load_error = None
+            self.primary_conn = None
+
+        def load_from_disk(self):
+            json_path = self.json_path
+            bak_path = json_path + ".bak"
+            try:
+                self.tables = _filter_persistent_tables(_read_json_file(json_path))
+                self.loaded = True
+                self.load_error = None
+                return
+            except MemoryError as e:
+                self.load_error = e
+                _STATS["db_oom"] += 1
+                raise
+            except OSError as e:
+                if not _is_not_found_error(e):
+                    self.load_error = e
+                    raise
+            except Exception as e:
+                try:
+                    self.tables = _filter_persistent_tables(_read_json_file(bak_path))
+                    self.loaded = True
+                    self.load_error = None
+                    print(f"Recovered JSON DB from backup after error: {e}")
+                    return
+                except Exception:
+                    self.load_error = e
+                    raise
+
+            try:
+                self.tables = _filter_persistent_tables(_read_json_file(bak_path))
+            except MemoryError as e:
+                self.load_error = e
+                _STATS["db_oom"] += 1
+                raise
+            except OSError as e:
+                if not _is_not_found_error(e):
+                    self.load_error = e
+                    raise
+                self.tables = {}
+            except Exception as e:
+                self.load_error = e
+                raise
+            self.loaded = True
+            self.load_error = None
+
+        def ensure_loaded(self):
+            if not self.loaded:
+                self.load_from_disk()
 
     class Connection:
-        def __init__(self, database, timeout=30.0):
+        def __init__(self, database_or_store, timeout=30.0):
+            if isinstance(database_or_store, _ResidentStore):
+                self._store = database_or_store
+                self.database = self._store.database
+            else:
+                self._store = _ResidentStore(database_or_store)
+                self._store.ensure_loaded()
+                self.database = database_or_store
+            self.db_path = self.database
+            self._open = True
+            self._epoch = 0
+            self._staged = {}
+            self._table_dirty = set()
+            self._view = _StagedTablesView(self)
+            self.dirty = False
+            self.persist_dirty = False
+            self._save_failed = False
+
+        @property
+        def tables(self):
+            return self._view if self._open else None
+
+        def _reopen(self, database):
             self.database = database
             self.db_path = database
-            self.tables = {}
-            self.load()
+            self._open = True
+            self._staged.clear()
+            self._table_dirty.clear()
+            self.dirty = False
+            self.persist_dirty = False
+            self._save_failed = False
 
-        def load(self):
-            json_path = self.db_path.replace(".sqlite3", ".json")
-            if os.path.exists(json_path):
-                try:
-                    with open(json_path, "r", encoding="utf-8") as f:
-                        self.tables = json.load(f)
-                except Exception:
-                    self.tables = {}
-            else:
-                self.tables = {}
-
-        def save(self):
-            json_path = self.db_path.replace(".sqlite3", ".json")
+        def _ensure_parent_dir(self, json_path):
             dir_name = os.path.dirname(json_path)
             if dir_name and not os.path.exists(dir_name):
-                try:
-                    os.makedirs(dir_name)
-                except Exception:
-                    pass
+                os.makedirs(dir_name)
+
+        def _persist_atomic(self, json_path, tables_dict):
+            self._ensure_parent_dir(json_path)
+            atomic_save_json(json_path, tables_dict)
+
+        def _check_open(self):
+            if not self._open:
+                raise DatabaseError("Connection is closed")
+
+        def _get_rows_readonly(self, table_name):
+            if table_name in self._staged:
+                return self._staged[table_name]
+            return self._store.tables.get(table_name, ())
+
+        def _stage_table_copy(self, table_name):
+            if table_name not in self._staged:
+                src = self._store.tables.get(table_name)
+                self._staged[table_name] = [dict(r) for r in src] if src else []
+            return self._staged[table_name]
+
+        def _mark_table_dirty(self, table_name):
+            self.dirty = True
+            self._table_dirty.add(table_name)
+            if table_name not in VOLATILE_TABLES:
+                self.persist_dirty = True
+
+        def _build_persistent_payload(self):
+            payload = {}
+            for k in set(self._store.tables.keys()) | set(self._staged.keys()):
+                if k in VOLATILE_TABLES:
+                    continue
+                rows = self._staged[k] if k in self._staged else self._store.tables.get(k)
+                if rows is not None:
+                    payload[k] = rows
+            return payload
+
+        def load(self):
+            self._check_open()
+            self._store.load_from_disk()
+            self._staged.clear()
+            self._table_dirty.clear()
+            self.dirty = False
+            self.persist_dirty = False
+            self._save_failed = False
+
+        def save(self):
+            self._check_open()
+            if self._store.load_error is not None:
+                raise self._store.load_error
+            self.persist_dirty = True
             try:
-                atomic_save_json(json_path, self.tables)
-            except Exception as e:
-                print(f"Failed to save JSON DB: {e}")
+                commit_if_dirty(self, self._persist_atomic)
+                for tbl in list(self._table_dirty):
+                    if tbl in self._staged:
+                        self._store.tables[tbl] = self._staged[tbl]
+                self._staged.clear()
+                self._table_dirty.clear()
+                self.dirty = False
+                self._save_failed = False
+            except Exception:
+                self._save_failed = True
+                raise
 
         def cursor(self):
+            self._check_open()
             return Cursor(self)
 
         def commit(self):
-            self.save()
+            self._check_open()
+            if self._store.load_error is not None:
+                raise self._store.load_error
+            if not self.dirty:
+                return
+            try:
+                if self.persist_dirty:
+                    commit_if_dirty(self, self._persist_atomic)
+                for tbl in list(self._table_dirty):
+                    if tbl in self._staged:
+                        self._store.tables[tbl] = self._staged[tbl]
+                self._staged.clear()
+                self._table_dirty.clear()
+                self.dirty = False
+                self.persist_dirty = False
+                self._save_failed = False
+            except Exception:
+                self._save_failed = True
+                raise
 
         def rollback(self):
-            self.load()
+            self._check_open()
+            if not self.dirty or self._save_failed:
+                return
+            self._staged.clear()
+            self._table_dirty.clear()
+            self.dirty = False
+            self.persist_dirty = False
 
         def close(self):
-            pass
+            self._staged.clear()
+            self._table_dirty.clear()
+            self.dirty = False
+            self.persist_dirty = False
+            self._save_failed = False
+            self._open = False
+            self._epoch += 1
 
     def connect(database, timeout=30.0):
-        return Connection(database, timeout)
+        json_path = database.replace(".sqlite3", ".json")
+        store = _STORES.get(json_path)
+        if store is None:
+            store = _ResidentStore(database)
+            store.ensure_loaded()
+            _STORES[json_path] = store
+        else:
+            store.ensure_loaded()
 
+        if store.primary_conn is None:
+            store.primary_conn = Connection(store, timeout)
+            return store.primary_conn
+        if not store.primary_conn._open:
+            store.primary_conn._reopen(database)
+            return store.primary_conn
+        return Connection(store, timeout)
 
     class Cursor:
         def __init__(self, connection):
             self.connection = connection
+            self._epoch = connection._epoch
             self.results = []
             self.index = 0
             self.rowcount = 0
             self.lastrowid = None
+
+        def _check_cursor_open(self):
+            self.connection._check_open()
+            if self._epoch != self.connection._epoch:
+                raise DatabaseError("Cursor belongs to a closed connection")
 
         def fetchone(self):
             if self.index < len(self.results):
@@ -176,47 +507,129 @@ else:
             self.index = len(self.results)
             return res
 
+        def executemany(self, sql, params_iter):
+            """動的同期の固定列 INSERT は採番・時刻取得をバッチあたり一度だけ行う。"""
+            self._check_cursor_open()
+            self.results = []
+            self.rowcount = self.index = 0
+            if sql == (
+                "INSERT INTO merged_records (hostname, ip_address, record_type, ttl, source_type, source_record_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)"
+            ):
+                table = "merged_records"
+                cols = ("hostname", "ip_address", "record_type", "ttl", "source_type", "source_record_id")
+            elif sql == (
+                "INSERT INTO other_records (source_proxy_id, hostname, ip_address, record_type, ttl) "
+                "VALUES (?, ?, ?, ?, ?)"
+            ):
+                table = "other_records"
+                cols = ("source_proxy_id", "hostname", "ip_address", "record_type", "ttl")
+            else:
+                raise DatabaseError("Unsupported batch statement")
+
+            rows = self.connection._stage_table_copy(table)
+            next_id = _next_row_id(rows, "record_id")
+            timestamp = _now_timestamp_str()
+            for params in params_iter:
+                if len(params) != len(cols):
+                    raise DatabaseError("Wrong number of batch parameters")
+                row = dict(zip(cols, params))
+                row["record_id"] = next_id
+                if table == "other_records":
+                    row["received_at"] = timestamp
+                else:
+                    row["created_at"] = row["updated_at"] = timestamp
+                rows.append(row)
+                next_id += 1
+                self.rowcount += 1
+            if self.rowcount:
+                self.connection._mark_table_dirty(table)
+            return self
+
         def execute(self, sql, params=None):
+            self._check_cursor_open()
             self.results = []
             self.index = 0
             self.rowcount = 0
 
             sql_clean = " ".join(sql.strip().split())
+            if not sql_clean:
+                return self
             sql_upper = sql_clean.upper()
+            sp_idx = sql_upper.find(" ")
+            cmd = sql_upper[:sp_idx] if sp_idx != -1 else sql_upper
 
-            if "PRAGMA JOURNAL_MODE=WAL" in sql_upper:
-                self.results = [("wal",)]
+            if cmd == "SELECT":
+                from_idx = sql_upper.find("FROM")
+                if from_idx != -1:
+                    cols_str = sql_clean[6:from_idx].strip()
+                    order_idx = sql_upper.find("ORDER BY")
+                    where_idx = sql_upper.find("WHERE")
+                    end_table = where_idx if where_idx != -1 else (order_idx if order_idx != -1 else len(sql_clean))
+                    table_name = sql_clean[from_idx + 4 : end_table].strip().split()[0]
+                    if table_name == "sqlite_master":
+                        self.results = []
+                        return self
+
+                    rows = self.connection._get_rows_readonly(table_name)
+                    if not rows:
+                        return self
+
+                    compiled_where = None
+                    if where_idx != -1:
+                        w_end = order_idx if (order_idx != -1 and order_idx > where_idx) else len(sql_clean)
+                        compiled_where = self._compile_where(sql_clean[where_idx + 5 : w_end].strip(), params)
+
+                    cols = (
+                        list(rows[0].keys())
+                        if cols_str == "*"
+                        else [c.strip().split(".")[-1] for c in cols_str.split(",")]
+                    )
+                    res_append = self.results.append
+                    if compiled_where is None:
+                        for row in rows:
+                            res_append(tuple(row.get(col, None) for col in cols))
+                    else:
+                        match_fn = self._match_where
+                        for row in rows:
+                            if match_fn(row, compiled_where):
+                                res_append(tuple(row.get(col, None) for col in cols))
                 return self
 
-            if "PRAGMA SYNCHRONOUS" in sql_upper or "PRAGMA BUSY_TIMEOUT" in sql_upper:
-                self.results = [("normal",)]
-                return self
+            if cmd == "PRAGMA":
+                if "PRAGMA JOURNAL_MODE=WAL" in sql_upper:
+                    self.results = [("wal",)]
+                    return self
 
-            if "PRAGMA TABLE_INFO" in sql_upper:
-                idx = sql_upper.find("TABLE_INFO")
-                sub = sql_clean[idx + 10 :].strip()
-                start, end = sub.find("("), sub.find(")")
-                if start != -1 and end != -1:
-                    table_name = sub[start + 1 : end].strip()
-                    if table_name == "static_hosts":
-                        self.results = [
-                            (0, "host_id", "INTEGER", 0, None, 1),
-                            (1, "hostname", "TEXT", 1, None, 0),
-                            (2, "ip_address", "TEXT", 0, None, 0),
-                            (3, "created_at", "DATETIME", 0, "CURRENT_TIMESTAMP", 0),
-                            (4, "updated_at", "DATETIME", 0, "CURRENT_TIMESTAMP", 0),
-                        ]
-                    elif table_name == "other_proxies":
-                        self.results = [
-                            (0, "proxy_id", "INTEGER", 0, None, 1),
-                            (1, "node_id", "TEXT", 0, None, 0),
-                            (2, "ip_address", "TEXT", 1, None, 0),
-                            (3, "port", "INTEGER", 0, "53080", 0),
-                            (4, "token", "TEXT", 1, None, 0),
-                            (5, "discovery_method", "TEXT", 1, None, 0),
-                            (6, "last_seen", "DATETIME", 0, "CURRENT_TIMESTAMP", 0),
-                            (7, "is_active", "BOOLEAN", 0, "1", 0),
-                        ]
+                if "PRAGMA SYNCHRONOUS" in sql_upper or "PRAGMA BUSY_TIMEOUT" in sql_upper:
+                    self.results = [("normal",)]
+                    return self
+
+                if "PRAGMA TABLE_INFO" in sql_upper:
+                    idx = sql_upper.find("TABLE_INFO")
+                    sub = sql_clean[idx + 10 :].strip()
+                    start, end = sub.find("("), sub.find(")")
+                    if start != -1 and end != -1:
+                        table_name = sub[start + 1 : end].strip()
+                        if table_name == "static_hosts":
+                            self.results = [
+                                (0, "host_id", "INTEGER", 0, None, 1),
+                                (1, "hostname", "TEXT", 1, None, 0),
+                                (2, "ip_address", "TEXT", 0, None, 0),
+                                (3, "created_at", "DATETIME", 0, "CURRENT_TIMESTAMP", 0),
+                                (4, "updated_at", "DATETIME", 0, "CURRENT_TIMESTAMP", 0),
+                            ]
+                        elif table_name == "other_proxies":
+                            self.results = [
+                                (0, "proxy_id", "INTEGER", 0, None, 1),
+                                (1, "node_id", "TEXT", 0, None, 0),
+                                (2, "ip_address", "TEXT", 1, None, 0),
+                                (3, "port", "INTEGER", 0, "53080", 0),
+                                (4, "token", "TEXT", 1, None, 0),
+                                (5, "discovery_method", "TEXT", 1, None, 0),
+                                (6, "last_seen", "DATETIME", 0, "CURRENT_TIMESTAMP", 0),
+                                (7, "is_active", "BOOLEAN", 0, "1", 0),
+                            ]
                 return self
 
             if sql_upper.startswith("CREATE TABLE"):
@@ -229,17 +642,26 @@ else:
                         table_name += char
                     else:
                         break
-                if table_name and table_name not in self.connection.tables:
-                    self.connection.tables[table_name] = []
+                if (
+                    table_name
+                    and table_name not in self.connection._staged
+                    and table_name not in self.connection._store.tables
+                ):
+                    self.connection._staged[table_name] = []
+                    self.connection._mark_table_dirty(table_name)
                 return self
 
             if sql_upper.startswith("ALTER TABLE"):
                 parts = sql_clean.split()
                 if len(parts) >= 6 and parts[3].upper() == "ADD" and parts[4].upper() == "COLUMN":
                     table_name, col_name = parts[2], parts[5]
-                    if table_name in self.connection.tables:
-                        for r in self.connection.tables[table_name]:
-                            r.setdefault(col_name, None)
+                    cur_rows = self.connection._get_rows_readonly(table_name)
+                    if cur_rows and any(col_name not in r for r in cur_rows):
+                        staged_rows = self.connection._stage_table_copy(table_name)
+                        for r in staged_rows:
+                            if col_name not in r:
+                                r[col_name] = None
+                        self.connection._mark_table_dirty(table_name)
                 return self
 
             if sql_upper.startswith("CREATE INDEX") or sql_upper.startswith("CREATE UNIQUE INDEX"):
@@ -247,16 +669,31 @@ else:
 
             if sql_upper.startswith("DELETE FROM"):
                 table_name = sql_clean.split()[2]
-                self.connection.tables.setdefault(table_name, [])
+                cur_rows = self.connection._get_rows_readonly(table_name)
+                if not cur_rows:
+                    self.rowcount = 0
+                    return self
                 if "WHERE" not in sql_upper:
-                    self.rowcount = len(self.connection.tables[table_name])
-                    self.connection.tables[table_name] = []
+                    self.rowcount = len(cur_rows)
+                    self.connection._staged[table_name] = []
+                    self.connection._mark_table_dirty(table_name)
                 else:
                     where_clause = sql_clean[sql_upper.index("WHERE") + 5 :].strip()
-                    self.connection.tables[table_name], deleted = self._filter_out(table_name, where_clause, params)
-                    self.rowcount = len(deleted)
+                    compiled_where = self._compile_where(where_clause, params)
+                    already_staged = table_name in self.connection._staged
+                    kept = []
+                    deleted_count = 0
+                    match_fn = self._match_where
+                    for r in cur_rows:
+                        if match_fn(r, compiled_where):
+                            deleted_count += 1
+                        else:
+                            kept.append(r if already_staged else dict(r))
+                    self.rowcount = deleted_count
+                    if deleted_count > 0:
+                        self.connection._staged[table_name] = kept
+                        self.connection._mark_table_dirty(table_name)
                 return self
-
 
             if sql_upper.startswith("INSERT"):
                 val_pos = sql_upper.find("VALUES")
@@ -278,7 +715,7 @@ else:
                 )
 
                 if table_name:
-                    rows = self.connection.tables.setdefault(table_name, [])
+                    rows = self.connection._stage_table_copy(table_name)
                     now_str = _now_timestamp_str()
                     new_row = {}
                     if table_name == "static_hosts":
@@ -306,6 +743,7 @@ else:
 
                     new_row.update(_parse_insert_values(sql_clean, cols, params))
                     rows.append(new_row)
+                    self.connection._mark_table_dirty(table_name)
                     self.rowcount = 1
                     for id_key in ("host_id", "record_id", "proxy_id"):
                         if id_key in new_row:
@@ -313,19 +751,23 @@ else:
                             break
                 return self
 
-
             if sql_upper.startswith("UPDATE"):
                 table_name = sql_clean.split()[1]
                 set_idx = sql_upper.find("SET")
                 where_idx = sql_upper.find("WHERE")
                 if set_idx != -1:
+                    cur_rows = self.connection._get_rows_readonly(table_name)
+                    if not cur_rows:
+                        self.rowcount = 0
+                        return self
                     set_clause = (
                         sql_clean[set_idx + 3 : where_idx].strip()
                         if where_idx != -1
                         else sql_clean[set_idx + 3 :].strip()
                     )
                     where_clause = sql_clean[where_idx + 5 :].strip() if where_idx != -1 else None
-                    rows = self.connection.tables.setdefault(table_name, [])
+                    already_staged = table_name in self.connection._staged
+                    rows = self.connection._stage_table_copy(table_name)
 
                     param_idx = 0
                     is_ttl_dec = "ttl=ttl-?" in set_clause.replace(" ", "").lower()
@@ -369,95 +811,50 @@ else:
                                     assign_specs.append((col, "value", expr))
 
                     where_params = params[param_idx:] if params else []
+                    compiled_where = self._compile_where(where_clause, where_params) if where_clause else None
+                    match_fn = self._match_where
                     updated_count = 0
+                    data_changed = False
                     for row in rows:
-                        if not where_clause or self._eval_where(row, where_clause, where_params):
+                        if compiled_where is None or match_fn(row, compiled_where):
                             if is_ttl_dec:
                                 if "ttl" in row and row["ttl"] is not None:
                                     try:
-                                        row["ttl"] = int(row["ttl"]) - int(dec_val)
+                                        old_ttl = row["ttl"]
+                                        new_ttl = int(old_ttl) - int(dec_val)
+                                        if new_ttl != old_ttl:
+                                            row["ttl"] = new_ttl
+                                            data_changed = True
                                     except (ValueError, TypeError):
                                         pass
                             else:
                                 for col, kind, spec_val in assign_specs:
+                                    old_val = row.get(col)
                                     if kind == "coalesce":
                                         pv, fb_col = spec_val
-                                        row[col] = pv if pv is not None else row.get(fb_col)
+                                        new_val = pv if pv is not None else row.get(fb_col)
                                     else:
-                                        row[col] = spec_val
+                                        new_val = spec_val
+                                    if col not in row or old_val != new_val:
+                                        row[col] = new_val
+                                        data_changed = True
                             updated_count += 1
                     self.rowcount = updated_count
-                return self
-
-
-            if sql_upper.startswith("SELECT") or sql_upper.startswith("WITH "):
-                if "WITH CANDIDATES" in sql_upper:
-                    self._run_merge_records_python()
-                    return self
-
-                from_idx = sql_upper.find("FROM")
-                if from_idx != -1:
-                    cols_str = sql_clean[6:from_idx].strip()
-                    order_idx = sql_upper.find("ORDER BY")
-                    where_idx = sql_upper.find("WHERE")
-                    end_table = where_idx if where_idx != -1 else (order_idx if order_idx != -1 else len(sql_clean))
-                    table_name = sql_clean[from_idx + 4 : end_table].strip().split()[0]
-                    if table_name == "sqlite_master":
-                        self.results = []
-                        return self
-
-                    where_clause = None
-                    if where_idx != -1:
-                        w_end = order_idx if (order_idx != -1 and order_idx > where_idx) else len(sql_clean)
-                        where_clause = sql_clean[where_idx + 5 : w_end].strip()
-
-                    rows = self.connection.tables.setdefault(table_name, [])
-                    cols = [c.strip().split(".")[-1] for c in cols_str.split(",")]
-                    if cols_str == "*":
-                        cols = list(rows[0].keys()) if rows else []
-
-                    for row in rows:
-                        if not where_clause or self._eval_where(row, where_clause, params):
-                            self.results.append(tuple(row.get(col, None) for col in cols))
+                    if data_changed:
+                        self.connection._mark_table_dirty(table_name)
+                    elif not already_staged:
+                        self.connection._staged.pop(table_name, None)
                 return self
 
             return self
 
-        def _eval_where(self, row, where_clause, params):
-            where_clean = where_clause.replace("(", "").replace(")", "")
-            where_upper = where_clean.upper()
-            if " OR " in where_upper:
-                norm = where_clean.replace(" or ", " OR ").replace(" Or ", " OR ")
-                parts = [p.strip() for p in norm.split(" OR ")]
-                param_idx = 0
-                for part in parts:
-                    match, consumed = self._eval_simple_cond(row, part, params[param_idx:] if params else [])
-                    param_idx += consumed
-                    if match:
-                        return True
-                return False
-            if " AND " in where_upper:
-                norm = where_clean.replace(" and ", " AND ").replace(" And ", " AND ")
-                parts = [p.strip() for p in norm.split(" AND ")]
-                param_idx = 0
-                for part in parts:
-                    match, consumed = self._eval_simple_cond(row, part, params[param_idx:] if params else [])
-                    param_idx += consumed
-                    if not match:
-                        return False
-                return True
-            match, _ = self._eval_simple_cond(row, where_clean, params)
-            return match
-
-        def _eval_simple_cond(self, row, cond_str, params):
+        def _compile_simple_cond(self, cond_str, params, p_idx):
             cond_clean = cond_str.strip()
             cond_up = cond_clean.upper()
             if cond_up.endswith(" IS NOT NULL"):
-                col = cond_clean[:-12].strip().split(".")[-1]
-                return row.get(col, None) is not None, 0
+                return (cond_clean[:-12].strip().split(".")[-1], "is_not_null", None, None), p_idx
             if cond_up.endswith(" IS NULL"):
-                col = cond_clean[:-8].strip().split(".")[-1]
-                return row.get(col, None) is None, 0
+                return (cond_clean[:-8].strip().split(".")[-1], "is_null", None, None), p_idx
 
             op = None
             for candidate_op in ("<=", ">=", "!=", "=", "<", ">"):
@@ -465,15 +862,14 @@ else:
                     op = candidate_op
                     break
             if not op:
-                col = cond_clean.split(".")[-1]
-                return bool(row.get(col, None)), 0
+                return (cond_clean.split(".")[-1], "truthy", None, None), p_idx
 
-            col, val_expr = [x.strip() for x in cond_clean.split(op, 1)]
-            col = col.split(".")[-1]
-            consumed = 0
+            col, val_expr = cond_clean.split(op, 1)
+            col = col.strip().split(".")[-1]
+            val_expr = val_expr.strip()
             if val_expr == "?":
-                val = params[0] if params else None
-                consumed = 1
+                val = params[p_idx] if (params and p_idx < len(params)) else None
+                p_idx += 1
             else:
                 val = val_expr.strip("'\"")
                 try:
@@ -481,130 +877,83 @@ else:
                 except ValueError:
                     pass
 
-            row_val = row.get(col, None)
-            if row_val is None or val is None:
-                return False, consumed
-
-            norm_row = int(row_val) if isinstance(row_val, bool) else row_val
+            if val is None:
+                return (col, "never", None, None), p_idx
             norm_val = int(val) if isinstance(val, bool) else val
-
-            if op == "=":
-                return str(norm_row) == str(norm_val), consumed
-            if op == "!=":
-                return str(norm_row) != str(norm_val), consumed
-
+            if op in ("=", "!="):
+                return (col, op, norm_val, str(norm_val)), p_idx
             try:
-                r_float = float(norm_row)
                 v_float = float(norm_val)
             except (ValueError, TypeError):
-                return False, consumed
+                return (col, "never", None, None), p_idx
+            return (col, op, v_float, None), p_idx
 
-            if op == "<=":
-                return r_float <= v_float, consumed
-            if op == ">=":
-                return r_float >= v_float, consumed
-            if op == "<":
-                return r_float < v_float, consumed
-            if op == ">":
-                return r_float > v_float, consumed
-            return False, consumed
+        def _compile_where(self, where_clause, params):
+            where_clean = where_clause.replace("(", "").replace(")", "")
+            where_upper = where_clean.upper()
+            p_idx = 0
+            if " OR " in where_upper:
+                norm = where_clean.replace(" or ", " OR ").replace(" Or ", " OR ")
+                conds = []
+                for part in norm.split(" OR "):
+                    c, p_idx = self._compile_simple_cond(part, params, p_idx)
+                    conds.append(c)
+                return ("or", conds)
+            if " AND " in where_upper:
+                norm = where_clean.replace(" and ", " AND ").replace(" And ", " AND ")
+                conds = []
+                for part in norm.split(" AND "):
+                    c, p_idx = self._compile_simple_cond(part, params, p_idx)
+                    conds.append(c)
+                return ("and", conds)
+            c, _ = self._compile_simple_cond(where_clean, params, 0)
+            return ("one", (c,))
 
-        def _filter_out(self, table_name, where_clause, params):
-            kept, deleted = [], []
-            for r in self.connection.tables[table_name]:
-                if self._eval_where(r, where_clause, params):
-                    deleted.append(r)
-                else:
-                    kept.append(r)
-            return kept, deleted
-
-
-        def _get_my_ips_with_masks(self):
-            try:
-                import scheduler
-
-                return scheduler._get_my_ips_with_masks()
-            except Exception:
-                return []
-
-        def _is_in_my_subnet(self, target_ip, my_ips_with_masks):
-            try:
-                import scheduler
-
-                return scheduler.is_in_my_subnet(target_ip, my_ips_with_masks)
-            except Exception:
+        def _match_single(self, row, cond):
+            col, op, val, val_str = cond
+            row_val = row.get(col, None)
+            if op == "=":
+                if row_val is None:
+                    return False
+                if row_val == val and not isinstance(row_val, bool):
+                    return True
+                return str(int(row_val) if isinstance(row_val, bool) else row_val) == val_str
+            if op == "!=":
+                if row_val is None:
+                    return False
+                return str(int(row_val) if isinstance(row_val, bool) else row_val) != val_str
+            if op == "is_not_null":
+                return row_val is not None
+            if op == "is_null":
+                return row_val is None
+            if op == "truthy":
+                return bool(row_val)
+            if op == "never" or row_val is None:
                 return False
+            try:
+                r_float = float(int(row_val) if isinstance(row_val, bool) else row_val)
+            except (ValueError, TypeError):
+                return False
+            if op == "<=":
+                return r_float <= val
+            if op == ">=":
+                return r_float >= val
+            if op == "<":
+                return r_float < val
+            if op == ">":
+                return r_float > val
+            return False
 
-
-        def _run_merge_records_python(self):
-            self.connection.tables["merged_records"] = []
-            candidates = []
-            my_ips_with_masks = self._get_my_ips_with_masks()
-            now_str = _now_timestamp_str()
-
-            for r in self.connection.tables.get("self_records", []):
-                ip = r.get("ip_address", "")
-                if not ip or ip.startswith("127.") or ip == "::1":
-                    continue
-                method = r.get("resolution_method")
-                is_self = method in ("static", "self_ip") or self._is_in_my_subnet(ip, my_ips_with_masks)
-                source_type = "self" if is_self else "other"
-                priority = 1 if method == "static" else (2 if is_self else 3)
-                candidates.append(
-                    {
-                        "hostname": r.get("hostname"),
-                        "ip_address": ip,
-                        "record_type": r.get("record_type", "A"),
-                        "ttl": r.get("ttl", 120),
-                        "source_type": source_type,
-                        "source_record_id": r.get("record_id", 0),
-                        "registered_at": r.get("updated_at") or now_str,
-                        "priority": priority,
-                    }
-                )
-
-            for r in self.connection.tables.get("other_records", []):
-                ip = r.get("ip_address", "")
-                if not ip or ip.startswith("127.") or ip == "::1":
-                    continue
-                is_self = self._is_in_my_subnet(ip, my_ips_with_masks)
-                candidates.append(
-                    {
-                        "hostname": r.get("hostname"),
-                        "ip_address": ip,
-                        "record_type": r.get("record_type", "A"),
-                        "ttl": r.get("ttl", 120),
-                        "source_type": "self" if is_self else "other",
-                        "source_record_id": r.get("record_id", 0),
-                        "registered_at": r.get("received_at") or now_str,
-                        "priority": 3,
-                    }
-                )
-
-            by_host = {}
-            for c in candidates:
-                by_host.setdefault(c["hostname"], []).append(c)
-
-            merged = []
-            for _host, items in by_host.items():
-                items.sort(key=lambda x: x["priority"])
-                best_prio = items[0]["priority"]
-                same_prio = [x for x in items if x["priority"] == best_prio]
-                same_prio.sort(key=lambda x: (x["registered_at"], x["source_record_id"]), reverse=True)
-                best = same_prio[0]
-                merged.append(
-                    {
-                        "record_id": len(merged) + 1,
-                        "hostname": best["hostname"],
-                        "ip_address": best["ip_address"],
-                        "record_type": best["record_type"],
-                        "ttl": best["ttl"],
-                        "source_type": best["source_type"],
-                        "source_record_id": best["source_record_id"],
-                        "created_at": now_str,
-                        "updated_at": now_str,
-                    }
-                )
-
-            self.connection.tables["merged_records"] = merged
-
+        def _match_where(self, row, compiled):
+            mode, conds = compiled
+            if mode == "one":
+                return self._match_single(row, conds[0])
+            if mode == "or":
+                for c in conds:
+                    if self._match_single(row, c):
+                        return True
+                return False
+            for c in conds:
+                if not self._match_single(row, c):
+                    return False
+            return True
